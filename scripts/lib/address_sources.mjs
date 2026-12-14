@@ -17,7 +17,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { finished, pipeline } from "node:stream/promises";
+import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { createGunzip, createGzip } from "node:zlib";
 
@@ -258,7 +258,10 @@ async function *readOpenAddressesJob(source, entry, options) {
   }
   const compressed = Readable.fromWeb(response.body);
   const gunzip = createGunzip();
-  compressed.pipe(gunzip);
+  // pipe() alone does not forward a disconnected response's error. Observe
+  // both ends immediately, including while the consumer is writing a batch.
+  const transfer = pipeline(compressed, gunzip);
+  transfer.catch(() => {});
   const lines = createInterface({ input: gunzip, crlfDelay: Infinity });
   let row = 0;
   try {
@@ -275,11 +278,13 @@ async function *readOpenAddressesJob(source, entry, options) {
       const record = openAddressesRecord(feature, entry);
       if (record) yield record;
     }
+    await transfer;
   } finally {
     clearTimeout(idleTimer);
     lines.close();
     if (!compressed.destroyed) compressed.destroy();
     if (!gunzip.destroyed) gunzip.destroy();
+    await transfer.catch(() => {});
   }
 }
 
@@ -294,7 +299,13 @@ async function prepareOpenAddressesSource(source, options) {
   // A resumed planet build must keep using the source snapshot with which it
   // started. Otherwise an upstream catalog update during a multi-hour run
   // invalidates hundreds of already-enriched regions after a process restart.
-  const cacheFresh = Boolean(entries) && (options.reuseCached === true
+  // An extractor upgrade changes the acquisition signature, but the
+  // in-flight address partitions still belong to the previous catalog.
+  const partial = readJson(join(dir, "partitions.partial", "partitions.progress.json"), null);
+  const resumePartition = partial?.completed?.length > 0
+    && partial.source?.snapshot === prior?.identity?.snapshot
+    && partial.source?.config === configFingerprint(source);
+  const cacheFresh = Boolean(entries) && (resumePartition || options.reuseCached === true
     || (refreshMs > 0
       && Date.now() - Date.parse(prior.checkedAt || prior.downloadedAt || 0) < refreshMs));
   if (!cacheFresh) {
@@ -569,17 +580,19 @@ function createBufferedJsonlWriter(path) {
 function createGzipJsonlWriter(path, level = 3, flags = "a") {
   const output = createWriteStream(path, { flags });
   const gzip = createGzip({ level });
-  gzip.pipe(output);
+  const transfer = pipeline(gzip, output);
+  let failure;
+  transfer.catch(error => { failure = error; });
   let closed = false;
   return {
     write(record) {
+      if (failure) throw failure;
       return gzip.write(`${JSON.stringify(record)}\n`) ? null : once(gzip, "drain");
     },
     async close() {
-      if (closed) return;
+      if (!closed) gzip.end();
       closed = true;
-      gzip.end();
-      await Promise.all([finished(gzip), finished(output)]);
+      await transfer;
     }
   };
 }

@@ -1,4 +1,6 @@
 import { posix } from "node:path";
+import { createHash } from "node:crypto";
+import { openRouteGraph } from "rangefind/route";
 
 const IMMUTABLE_OBJECT = /\.bin(?:\.gz)?$/u;
 
@@ -67,24 +69,119 @@ export function collectRoadCatalogProtections(catalog, catalogPath, protections)
   protections.paths.add(catalogPath);
   for (const index of catalog?.indexes || []) {
     const base = safeRelativePath(index?.base);
-    // Route roots contain their pack table in a compact binary object, so the
-    // JSON catalog cannot enumerate each live pack. Protect exactly the live
-    // regional prefix; update-time --prune owns superseded objects inside it.
+    // Keep the entire namespace protected unless we decode and validate
+    // the corresponding binary root and its live pack table below.
     if (base?.startsWith("routes/") && base !== "routes/catalog.json") {
       protections.prefixes.add(`${base.replace(/\/$/u, "")}/`);
     }
   }
 }
 
+// The compact manifest omits doc values, bitmap and facet pack tables.
+// A generation-zero snapshot keeps its own full manifest at the shard root.
+export async function protectSearchManifest(path, read, protections, nested = false) {
+  const manifest = await read(path);
+  if (manifest?.engine !== "rangefind" || manifest.version !== 1) {
+    throw new Error(`Unexpected search manifest: ${path}`);
+  }
+  collectManifestProtections(manifest, path, protections);
+  if (manifest.generations !== undefined) {
+    if (nested || !Array.isArray(manifest.generations) || !manifest.generations.length) {
+      throw new Error(`Invalid generations in ${path}`);
+    }
+    for (const generation of manifest.generations) {
+      const child = generationManifestPath(posix.dirname(path), generation);
+      if (!child || child === path) throw new Error(`Invalid generation in ${path}`);
+      await protectSearchManifest(child, read, protections, true);
+    }
+    return;
+  }
+  const fullPath = path.replace(/\.min\.json$/u, ".json");
+  const full = fullPath === path ? manifest : await read(fullPath);
+  const table = full?.object_store?.pack_table;
+  const required = { doc_values: "docValues", doc_value_sorted: "docValueSorted",
+    filter_bitmaps: "filterBitmaps", facet_dictionaries: "facets" };
+  const missing = Object.entries(required).some(([lazy, group]) =>
+    manifest.lazy_manifests?.[lazy] && !Array.isArray(table?.[group]));
+  if (missing || !table || full.built_at !== manifest.built_at || full.total !== manifest.total) {
+    throw new Error(`Incomplete or inconsistent full manifest: ${fullPath}`);
+  }
+  collectManifestProtections(full, fullPath, protections);
+  if (manifest.lazy_manifests?.full) {
+    const lazy = relativeTo(posix.dirname(path), manifest.lazy_manifests.full);
+    if (!lazy) throw new Error(`Invalid full manifest path in ${path}`);
+    // The two normal full manifests are identical. Check the other copy
+    // separately when it differs, including wrapped generation zero.
+    if (lazy !== fullPath && !read.sameContent?.(lazy, fullPath)) {
+      const extra = await read(lazy);
+      if (!extra?.object_store?.pack_table) throw new Error(`Incomplete manifest: ${lazy}`);
+      collectManifestProtections(extra, lazy, protections);
+    }
+  }
+}
+
+// The route reader already understands the binary pack table. Open only
+// the root. Never infer liveness from file ages or partial local mirrors.
+export async function protectRoadIndex(index, store, protections) {
+  const base = safeRelativePath(index.base);
+  if (!base || !/^routes\/[^/]+\/[^/]+\/?$/u.test(base)) throw new Error("Invalid route prefix");
+  const prefix = base.replace(/\/?$/u, "/");
+  const manifest = index.manifest;
+  const rootName = manifest?.root;
+  if (manifest?.format !== "rfroutegraph-v1" || !/^root\.[0-9a-f]{24}\.bin\.gz$/u.test(rootName)) return false;
+  const remote = JSON.parse(await store.getText(prefix + "manifest.json"));
+  if (remote.root !== rootName || remote.portals?.file !== manifest.portals?.file) return false;
+  const bytes = await store.getBytes(prefix + rootName);
+  const digest = createHash("sha256").update(bytes).digest("hex").slice(0, 24);
+  if (rootName !== `root.${digest}.bin.gz`) throw new Error(`Invalid route checksum: ${prefix}`);
+  const { root } = await openRouteGraph({ io: {
+    async readFile(name) {
+      if (name === "manifest.json") return Buffer.from(JSON.stringify(manifest));
+      if (name === rootName) return bytes;
+      throw new Error(`Unexpected route file: ${name}`);
+    },
+    async readRange() { throw new Error("Unexpected range read during GC"); }
+  } });
+  if (root.profile !== index.profile || root.shards.length !== manifest.shards + 1
+      || root.nodeCount !== manifest.nodes || !root.namesFile || !manifest.portals?.file) return false;
+  const files = [rootName, root.namesFile, manifest.portals.file];
+  if (index.portals?.file) files.push(index.portals.file);
+  for (const shard of root.shards) {
+    if (!safeRelativePath(shard.dir) || !Array.isArray(shard.packs)) return false;
+    for (const file of shard.packs) {
+      if (!safeRelativePath(file) || file !== posix.basename(file)) return false;
+      files.push(posix.join(shard.dir, file));
+    }
+  }
+  for (const file of files) {
+    if (safeRelativePath(file) !== file || !IMMUTABLE_OBJECT.test(file)) return false;
+    protections.paths.add(prefix + file);
+  }
+  protections.prefixes.delete(prefix);
+  return true;
+}
+
 export function isProtectedObject(path, protections) {
+  // Compressed segment manifests and binary doc-value manifests refer
+  // to these files transitively. Never infer their obsolescence from JSON.
+  if (path.includes("/segments/") || path.includes("/doc-values/checksums.")) return true;
   if (protections.paths.has(path) || protections.basenames.has(posix.basename(path))) return true;
-  for (const prefix of protections.prefixes) {
-    if (path.startsWith(prefix)) return true;
+  // Walk the object's parents instead of scanning thousands of prefixes.
+  for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", slash + 1)) {
+    if (protections.prefixes.has(path.slice(0, slash + 1))) return true;
   }
   return false;
 }
 
-export function updateCandidateState({ objects, protections, previous = {}, now, graceMs }) {
+function managedObject(path) {
+  if (!/^(?:shards|authority|text-routing|routes)\//u.test(path)) return false;
+  if (path.startsWith("routes/")) {
+    return /^routes\/[^/]+\/[^/]+\/(?:(?:root|names|portals)|(?:objects|top|shards\/\d+)\/\d+)\.[0-9a-f]{24}\.bin(?:\.gz)?$/u.test(path);
+  }
+  return /(?:\.|\/)[0-9a-f]{24}\.bin(?:\.gz)?$/u.test(path);
+}
+
+export function updateCandidateState({ objects, protections, previous = {}, now, graceMs, roadGraceMs = graceMs }) {
   const current = {};
   const eligible = [];
   let immutableObjects = 0;
@@ -93,31 +190,38 @@ export function updateCandidateState({ objects, protections, previous = {}, now,
   let protectedBytes = 0;
   let pendingBytes = 0;
   let eligibleBytes = 0;
+  let pendingRoadBytes = 0;
+  const timestamp = Date.parse(now);
 
   for (const object of objects) {
     if (!IMMUTABLE_OBJECT.test(object.path)) continue;
     immutableObjects++;
     immutableBytes += object.size;
-    if (isProtectedObject(object.path, protections)) {
+    if (!managedObject(object.path) || isProtectedObject(object.path, protections)) {
       protectedObjects++;
       protectedBytes += object.size;
       continue;
     }
 
     const known = previous[object.path];
+    const sameObject = known && known.size === object.size
+      && known.modTime === (object.modTime || null) && (known.etag || null) === (object.etag || null);
     const candidate = {
-      firstSeenAt: known?.firstSeenAt || now,
+      firstSeenAt: (sameObject && known.firstSeenAt) || now,
+      etag: object.etag || null,
       lastSeenAt: now,
       size: object.size,
       modTime: object.modTime || null
     };
     current[object.path] = candidate;
-    const age = Date.parse(now) - Date.parse(candidate.firstSeenAt);
-    if (Number.isFinite(age) && age >= graceMs) {
+    const age = timestamp - Date.parse(candidate.firstSeenAt);
+    const road = object.path.startsWith("routes/");
+    if (Number.isFinite(age) && age >= (road ? Math.max(graceMs, roadGraceMs) : graceMs)) {
       eligible.push(object.path);
       eligibleBytes += object.size;
     } else {
       pendingBytes += object.size;
+      if (road) pendingRoadBytes += object.size;
     }
   }
 
@@ -131,6 +235,7 @@ export function updateCandidateState({ objects, protections, previous = {}, now,
       protectedBytes,
       pendingObjects: Object.keys(current).length - eligible.length,
       pendingBytes,
+      pendingRoadBytes,
       eligibleObjects: eligible.length,
       eligibleBytes
     }

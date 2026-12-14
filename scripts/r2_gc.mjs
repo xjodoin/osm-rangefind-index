@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   collectManifestProtections,
   collectRoadCatalogProtections,
   createProtections,
-  generationManifestPath,
+  protectRoadIndex,
+  protectSearchManifest,
   updateCandidateState
 } from "./lib/r2_gc.mjs";
+import { acquireProcessLock } from "./lib/process_lock.mjs";
 import { createR2Store } from "./lib/r2_store.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -30,7 +32,9 @@ function parseArgs(argv) {
     else if (arg === "--report") args.reportPath = resolve(argv[++i]);
     else throw new Error(`Unknown argument: ${arg}`);
   }
-  if (!Number.isFinite(args.graceDays) || args.graceDays < 1) throw new Error("--grace-days must be at least 1.");
+  if (!Number.isFinite(args.graceDays) || args.graceDays < 7) throw new Error("--grace-days must be at least 7.");
+  args.roadGraceDays = Math.max(args.graceDays, Number(process.env.ROAD_OBJECT_PRUNE_GRACE_DAYS || 7));
+  if (!Number.isFinite(args.roadGraceDays)) throw new Error("Invalid ROAD_OBJECT_PRUNE_GRACE_DAYS");
   return args;
 }
 
@@ -42,8 +46,37 @@ function loadJson(path, fallback) {
   }
 }
 
-async function fetchManifest(store, path) {
-  return JSON.parse(await store.getText(path));
+function saveJson(path, data) {
+  const tmp = path + ".tmp";
+  writeFileSync(tmp, JSON.stringify(data));
+  renameSync(tmp, path);
+}
+
+function manifestReader(store, objects) {
+  const etags = new Map();
+  for (const object of objects) {
+    if (object.path.endsWith(".json") && object.etag) etags.set(object.path, object.etag);
+  }
+  const read = async path => {
+    if (!path.startsWith("shards/") || posix.normalize(path) !== path) throw new Error(`Unsafe manifest path: ${path}`);
+    const etag = etags.get(path);
+    // Local manifests survive shard cleanup. Reuse only an exact match
+    // with the remote object's single-part ETag, otherwise read R2.
+    if (/^"[a-f0-9]{32}"$/u.test(etag)) {
+      let local;
+      try {
+        local = readFileSync(join(projectRoot, "work/public/rangefind", path));
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      if (local && createHash("md5").update(local).digest("hex") === etag.slice(1, -1)) {
+        return JSON.parse(local.toString("utf8"));
+      }
+    }
+    return JSON.parse(await store.getText(path));
+  };
+  read.sameContent = (a, b) => etags.has(a) && etags.get(a) === etags.get(b);
+  return read;
 }
 
 async function parallelMap(values, concurrency, fn) {
@@ -58,36 +91,54 @@ async function parallelMap(values, concurrency, fn) {
   return results;
 }
 
-async function loadProtections(store) {
+async function loadProtections(store, objects) {
   const protections = createProtections();
   const rootPath = "manifest.min.json";
   const rootText = await store.getText(rootPath);
   const root = JSON.parse(rootText);
   collectManifestProtections(root, rootPath, protections);
-  const shards = Array.isArray(root.shards) ? root.shards : [];
-
-  await parallelMap(shards, 8, async shard => {
-    const shardBase = String(shard.path || `shards/${shard.id}/`).replace(/\/?$/u, "/");
-    const manifestPath = posix.normalize(posix.join(shardBase, shard.manifest || "manifest.min.json"));
-    const manifest = await fetchManifest(store, manifestPath);
-    collectManifestProtections(manifest, manifestPath, protections);
-    for (const generation of manifest.generations || []) {
-      const childPath = generationManifestPath(shardBase, generation);
-      if (!childPath) throw new Error(`Unsafe generation manifest path in ${manifestPath}`);
-      const child = await fetchManifest(store, childPath);
-      collectManifestProtections(child, childPath, protections);
-    }
+  if (root.format !== "rangefind-sharded-v1" || !Array.isArray(root.shards) || !root.shards.length) {
+    throw new Error("Invalid or empty search root; refusing cleanup");
+  }
+  const shards = root.shards;
+  const read = manifestReader(store, objects);
+  const seen = new Set();
+  // Full manifests can exceed 200 MB. Bound simultaneous decodes.
+  await parallelMap(shards, 2, async shard => {
+    const base = shard.path || `shards/${shard.id}/`;
+    const path = posix.join(base, shard.manifest || "manifest.min.json");
+    if (!shard.id || seen.has(path)) throw new Error(`Invalid shard: ${path}`);
+    seen.add(path);
+    await protectSearchManifest(path, read, protections);
   });
 
   let roadCatalogText = "";
+  let resolvedRoads = 0;
   try {
     roadCatalogText = await store.getText("routes/catalog.json");
-    collectRoadCatalogProtections(JSON.parse(roadCatalogText), "routes/catalog.json", protections);
   } catch (error) {
     if (Number(error?.$metadata?.httpStatusCode || 0) !== 404 && error?.name !== "NoSuchKey") throw error;
+    protections.prefixes.add("routes/");
+  }
+  if (roadCatalogText) {
+    const catalog = JSON.parse(roadCatalogText);
+    if (catalog.format !== "rangefind-route-catalog-v1" || !Array.isArray(catalog.indexes) || !catalog.indexes.length) {
+      throw new Error("Invalid or empty road catalog; refusing cleanup");
+    }
+    collectRoadCatalogProtections(catalog, "routes/catalog.json", protections);
+    if (new Set(catalog.indexes.map(index => posix.normalize(index.base))).size !== catalog.indexes.length) {
+      throw new Error("Duplicate route index");
+    }
+    await parallelMap(catalog.indexes, 6, async index => {
+      if (await protectRoadIndex(index, store, protections)) resolvedRoads++;
+    });
+    console.log(`Resolved ${resolvedRoads}/${catalog.indexes.length} route graphs. Other live prefixes remain protected.`);
+  } else {
+    protections.prefixes.add("routes/");
   }
 
   return {
+    resolvedRoads,
     protections,
     rootHash: createHash("sha256").update(rootText).update("\n").update(roadCatalogText).digest("hex"),
     shards: shards.length
@@ -127,19 +178,34 @@ function formatBytes(bytes) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const store = createR2Store();
+  // Direct npm updates and root refreshes also use this process lock.
+  const release = acquireProcessLock(join(projectRoot, "work/.lock"), { label: "Another index operation" });
+  let store;
+  try {
+    store = createR2Store();
+    await run(store, args);
+  } finally {
+    release();
+    store?.close();
+  }
+}
+
+async function run(store, args) {
   const now = new Date().toISOString();
   console.log(`[${now}] R2 GC ${args.apply ? "apply" : "dry-run"}: collecting live manifest references.`);
-  const live = await loadProtections(store);
-  console.log(`[${new Date().toISOString()}] Protected ${live.protections.paths.size.toLocaleString()} exact paths, ${live.protections.basenames.size.toLocaleString()} object names, and ${live.protections.prefixes.size.toLocaleString()} directory prefixes across ${live.shards} shards.`);
+  const before = await publicationHash(store);
   const objects = await listObjects(store);
+  const live = await loadProtections(store, objects);
+  if (before !== live.rootHash) throw new Error("Publication changed during inventory");
+  console.log(`[${new Date().toISOString()}] Protected ${live.protections.paths.size.toLocaleString()} exact paths, ${live.protections.basenames.size.toLocaleString()} object names, and ${live.protections.prefixes.size.toLocaleString()} directory prefixes across ${live.shards} shards.`);
   const prior = loadJson(args.statePath, { version: 1, candidates: {} });
   const planned = updateCandidateState({
     objects,
     protections: live.protections,
-    previous: prior.candidates || {},
+    previous: prior.version === 2 && prior.bucket === store.bucket && prior.prefix === store.prefix ? prior.candidates || {} : {},
     now,
-    graceMs: args.graceDays * 86400_000
+    graceMs: args.graceDays * 86400_000,
+    roadGraceMs: args.roadGraceDays * 86400_000
   });
   const rootHashAfter = await publicationHash(store);
   if (rootHashAfter !== live.rootHash) throw new Error("Root manifest changed during the GC scan; refusing to continue.");
@@ -149,10 +215,12 @@ async function main() {
     scannedAt: now,
     mode: args.apply ? "apply" : "dry-run",
     graceDays: args.graceDays,
+    roadGraceDays: args.roadGraceDays,
     bucket: store.bucket,
     prefix: store.prefix,
     rootHash: live.rootHash,
     shards: live.shards,
+    resolvedRoads: live.resolvedRoads,
     listedObjects: objects.length,
     ...planned.summary,
     deletedObjects: 0,
@@ -161,10 +229,10 @@ async function main() {
 
   if (args.apply) {
     mkdirSync(dirname(args.statePath), { recursive: true });
-    writeFileSync(args.statePath, JSON.stringify({ version: 1, updatedAt: now, candidates: planned.candidates }, null, 2));
+    saveJson(args.statePath, { version: 2, bucket: store.bucket, prefix: store.prefix, updatedAt: now, candidates: planned.candidates });
     await store.deleteObjects(planned.eligible);
     for (const path of planned.eligible) delete planned.candidates[path];
-    writeFileSync(args.statePath, JSON.stringify({ version: 1, updatedAt: now, candidates: planned.candidates }, null, 2));
+    saveJson(args.statePath, { version: 2, bucket: store.bucket, prefix: store.prefix, updatedAt: now, candidates: planned.candidates });
     report.deletedObjects = planned.summary.eligibleObjects;
     report.deletedBytes = planned.summary.eligibleBytes;
   }
@@ -174,7 +242,6 @@ async function main() {
   console.log(`[${new Date().toISOString()}] R2 GC: ${report.protectedObjects.toLocaleString()} live immutable objects (${formatBytes(report.protectedBytes)}), ${report.pendingObjects.toLocaleString()} awaiting grace (${formatBytes(report.pendingBytes)}), ${report.eligibleObjects.toLocaleString()} eligible (${formatBytes(report.eligibleBytes)}).`);
   if (!args.apply) console.log("Dry-run only; candidate state and R2 were not changed.");
   else console.log(`Deleted ${report.deletedObjects.toLocaleString()} objects (${formatBytes(report.deletedBytes)}).`);
-  store.close();
 }
 
 main().catch(error => {

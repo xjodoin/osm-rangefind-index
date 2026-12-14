@@ -73,7 +73,6 @@ import {
   waitForSystemHeadroom
 } from "./lib/adaptive_stage_limiter.mjs";
 import { acquireProcessLock } from "./lib/process_lock.mjs";
-import { appendStaleObjectPaths } from "./lib/root_artifacts.mjs";
 import {
   buildDiscoveryDocument,
   DISCOVERY_PATH,
@@ -98,6 +97,8 @@ import {
   recordPbfIdentity
 } from "./lib/acquisition_resume.mjs";
 import {
+  advanceUnchangedBuild,
+  canCleanupPublishedBuild,
   buildContentFingerprint,
   buildShardFingerprint,
   previouslyBuiltBuilderVersion,
@@ -124,7 +125,6 @@ import {
 import {
   buildRoadCatalog,
   normalizeRoadIndexConfig,
-  planRoadObjectPrune,
   roadFederationNeighbors,
   roadIndexesEnabledForRegion,
   roadIndexesCurrent,
@@ -473,7 +473,8 @@ function roadIdentityRegion(region, state) {
 }
 
 function bootstrapPublicationPending(regions, state, upload) {
-  if (!regions.every(hasCorpus)) return false;
+  if (!regions.every(region => hasCorpus(region)
+      && state.regions[region.id]?.extractSchema === OSM_EXTRACTION_SCHEMA_VERSION)) return false;
   const published = new Set(state.publishedRoot?.regionIds || []);
   return regions.some(region => {
     const entry = state.regions[region.id] || {};
@@ -610,7 +611,7 @@ function hydrateStateFromLocalArtifacts(regions, state) {
   for (const region of regions) {
     const entry = state.regions[region.id] || (state.regions[region.id] = {});
     const manifest = loadJson(join(OUT, "shards", region.id, "manifest.json"), null);
-    const osmMeta = loadJson(`${regionOsmJsonl(region)}.meta.json`, null);
+    const osmMeta = loadJson(join(regionWorkRoot(region), "data/osm-places.meta.json"), null);
     const enrichmentMeta = loadJson(`${regionJsonl(region)}.meta.json`, null);
     if (!entry.pbfLastModified && manifest?.meta?.data_version) {
       entry.pbfLastModified = String(manifest.meta.data_version);
@@ -643,17 +644,22 @@ function recoverCompletedEnrichedCorpus(region, state) {
   const enrichmentIdentity = region.enrichmentIdentity || "";
   const enriched = regionEnrichedJsonl(region);
   const meta = loadJson(`${enriched}.meta.json`, null);
-  const osmMeta = loadJson(`${regionOsmJsonl(region)}.meta.json`, null);
+  const osmMeta = loadJson(join(regionWorkRoot(region), "data/osm-places.meta.json"), null);
   const pbf = existsSync(region.pbf) ? statSync(region.pbf) : null;
   const currentPbf = pbf
     ? Number(osmMeta?.pbfBytes) === pbf.size && Math.floor(Number(osmMeta?.pbfMtimeMs)) === Math.floor(pbf.mtimeMs)
     : Boolean(identity && Number(osmMeta?.pbfBytes) === Number(entry.pbfBytes));
   const currentSources = Array.isArray(meta?.sources)
     && regionAddressSourceIdentity(meta.sources) === enrichmentIdentity;
-  const validOutput = existsSync(enriched)
-    ? statSync(enriched).size === Number(meta?.bytes)
-    : existsSync(`${enriched}.pending.gz`) || existsSync(`${enriched}.gz`);
+  // Only recover interrupted enrichment when the exact input and plain
+  // output can still be verified. An older .gz may be the delta base.
+  const osm = regionOsmCorpusInput(region);
+  const input = existsSync(osm) ? statSync(osm) : null;
+  const validOutput = input && meta?.osm?.path === osm && meta.osm.bytes === input.size
+    && meta.osm.mtimeMs === Math.floor(input.mtimeMs)
+    && existsSync(enriched) && statSync(enriched).size === Number(meta.bytes);
   const rejectionReasons = [
+    Number(osmMeta?.schemaVersion) === OSM_EXTRACTION_SCHEMA_VERSION ? "" : "extraction schema",
     Number(meta?.schemaVersion) === 1 ? "" : "metadata schema",
     Number(meta?.totalDocs) > 0 ? "" : "document count",
     currentPbf ? "" : "PBF identity",
@@ -839,7 +845,7 @@ async function extractOsmCorpus(region, state) {
   // The compressed snapshot stays: it is the corpus the built shard
   // reflects and the base the delta diff runs against. Cleanup replaces it
   // only after the shard is rebuilt/updated and uploaded.
-  const priorOsmMeta = loadJson(`${regionOsmJsonl(region)}.meta.json`, null);
+  const priorOsmMeta = loadJson(join(regionWorkRoot(region), "data/osm-places.meta.json"), null);
   const pbf = statSync(region.pbf);
   const reusableOsm = Number(priorOsmMeta?.schemaVersion) === OSM_EXTRACTION_SCHEMA_VERSION
     && existsSync(regionOsmCorpusInput(region))
@@ -986,32 +992,6 @@ async function uploadRoadIndex(region, profile, store) {
   await store.putFiles(publish.dependencyManifests, target);
   await store.putFiles(publish.rootManifests, target);
   log(`${region.id}/${profile}: uploaded ${result.files.toLocaleString()} immutable road file(s), ${(result.bytes / 1024 / 1024).toFixed(1)} MiB in ${Math.round((Date.now() - started) / 1000)}s.`);
-  return new Set([
-    ...content,
-    ...publish.dependencyManifests,
-    ...publish.rootManifests
-  ].map(file => `${target}/${file.relative}`));
-}
-
-async function pruneRoadIndex(region, profile, profileState, keep, store) {
-  const target = `routes/${profile}/${region.id}`;
-  const configuredDays = Number(process.env.ROAD_OBJECT_PRUNE_GRACE_DAYS || 7);
-  const graceDays = Number.isFinite(configuredDays) ? Math.max(1, configuredDays) : 7;
-  const planned = planRoadObjectPrune({
-    objects: await store.listObjects(`${target}/`),
-    keep,
-    previous: profileState.pruneCandidates || {},
-    now: new Date().toISOString(),
-    graceMs: graceDays * 86400_000
-  });
-  await store.deleteObjects(planned.eligible);
-  profileState.pruneCandidates = planned.candidates;
-  if (planned.eligible.length) {
-    log(`${region.id}/${profile}: pruned ${planned.eligible.length.toLocaleString()} road object(s) after ${graceDays}-day grace (${(planned.eligibleBytes / 1024 / 1024).toFixed(1)} MiB).`);
-  }
-  if (Object.keys(planned.candidates).length) {
-    log(`${region.id}/${profile}: deferred ${Object.keys(planned.candidates).length.toLocaleString()} superseded road object(s) for reader-safe cleanup (${(planned.pendingBytes / 1024 / 1024).toFixed(1)} MiB).`);
-  }
 }
 
 async function ensureRoadIndexes(region, state, options, store, args, remaining) {
@@ -1114,13 +1094,9 @@ async function ensureRoadIndexes(region, state, options, store, args, remaining)
       saveState(state);
     }
     if (args.upload) {
-      const keep = await uploadRoadIndex(region, profile, store);
+      await uploadRoadIndex(region, profile, store);
       profileState.uploadedFingerprint = identity.fingerprint;
       saveState(state);
-      if (args.prune) {
-        await pruneRoadIndex(region, profile, profileState, keep, store);
-        saveState(state);
-      }
       if (!args.keepArtifacts) {
         rmSync(output, { recursive: true, force: true });
         rmSync(source, { force: true });
@@ -1487,7 +1463,7 @@ function partitionPublishFiles(root) {
   };
 }
 
-async function uploadShard(region, store, prune) {
+async function uploadShard(region, store) {
   const local = join(OUT, "shards", region.id);
   const target = `shards/${region.id}`;
   const publish = partitionPublishFiles(local);
@@ -1497,22 +1473,11 @@ async function uploadShard(region, store, prune) {
   // Stable shard manifests flip only after every immutable object and
   // generation-scoped manifest they reference is durable in R2.
   await store.putFiles(publish.rootManifests, target);
-  if (prune) {
-    const keep = new Set(publish.files.map(file => `${target}/${file.relative}`));
-    const stale = (await store.listObjects(`${target}/`))
-      .map(object => object.path)
-      .filter(path => !keep.has(path) && !path.includes("/_build/"));
-    await store.deleteObjects(stale);
-    if (stale.length) log(`${region.id}: pruned ${stale.length.toLocaleString()} superseded R2 object(s).`);
-  }
   log(`${region.id}: direct R2 upload ${contentResult.files.toLocaleString()} immutable file(s), ${(contentResult.bytes / 1024 / 1024).toFixed(1)} MiB in ${Math.round((Date.now() - started) / 1000)}s.`);
 }
 
-async function uploadRoot(store, args) {
-  // Routing artifacts are content-addressed, so copying them before the
-  // manifests flip keeps R2 consistent at every instant. Old files linger
-  // until a --prune run deletes them in S3 batches.
-  const staleByPrefix = [];
+async function uploadRoot(store) {
+  // The weekly collector owns retirement after the reader grace period.
   const localManifest = loadJson(join(OUT, "manifest.min.json"), null);
   let remoteManifest = null;
   try {
@@ -1530,21 +1495,10 @@ async function uploadRoot(store, args) {
     } else {
       await store.putFiles(files, prefix);
     }
-    if (args?.prune) {
-      const keep = new Set(files.map(file => `${prefix}/${file.relative}`));
-      appendStaleObjectPaths(
-        staleByPrefix,
-        await store.listObjects(`${prefix}/`),
-        keep
-      );
-    }
   }
   for (const name of ["manifest.json", "manifest.min.json"]) {
     await store.putFile(join(OUT, name), name);
   }
-  // Only retire routing objects after both stable root manifests have flipped.
-  await store.deleteObjects(staleByPrefix);
-  if (staleByPrefix.length) log(`Routing artifacts: pruned ${staleByPrefix.length.toLocaleString()} superseded R2 object(s).`);
 }
 
 // --- text routing --------------------------------------------------------------
@@ -2054,11 +2008,9 @@ function publishStatusArtifacts(regions, state, store, upload, includePage = fal
 // bucket or changed R2 credentials must not be trusted-through. One cheap
 // HEAD call per shard per run.
 async function remoteHasShard(store, region) {
-  try {
-    return await store.exists(`shards/${region.id}/manifest.min.json`);
-  } catch {
-    return false;
-  }
+  // The store maps only a real 404 to false. A transient error must not
+  // clear the published fingerprint and trigger a full rebuild.
+  return store.exists(`shards/${region.id}/manifest.min.json`);
 }
 
 // --- step 6: cleanup -----------------------------------------------------------
@@ -2114,6 +2066,10 @@ function pruneShardDir(region) {
 // here too, so ADDRESS_CANDIDATE_CACHE=0 also reclaims its disk.
 // PBFs re-download only when Geofabrik publishes a new version.
 async function cleanupRegion(region, state) {
+  if (!canCleanupPublishedBuild(state.regions[region.id], shardFingerprint(region, state))) {
+    log(`${region.id}: preserving pending corpus for a different build.`);
+    return;
+  }
   if (!region.pinned) rmSync(region.pbf, { force: true });
   await compressJsonl(region);
   const dataDir = join(regionWorkRoot(region), "data");
@@ -2135,7 +2091,7 @@ async function cleanupRegion(region, state) {
 
 async function uploadAndCleanupShard(region, state, store, args) {
   const entry = state.regions[region.id];
-  await uploadShard(region, store, args.prune && entry.localComplete === true);
+  await uploadShard(region, store);
   entry.uploadedFingerprint = entry.builtFingerprint;
   saveState(state);
   log(`${region.id}: shard uploaded to R2.`);
@@ -2189,6 +2145,7 @@ function printStatus(regions, state, roadConfig = { enabled: false, profiles: []
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.prune) log("--prune: superseded packs are retired by the scheduled manifest-aware R2 collector after the grace period.");
   const loaded = loadRegions(args);
   const { regions } = loaded;
   const allRegions = args.regions
@@ -2602,6 +2559,16 @@ async function main() {
   // 3: frozen stats (regenerating cascades a full rebuild via fingerprints).
   const ready = regions.filter(region => hasCorpus(region));
   if (!ready.length) throw new Error("No region has an extracted corpus yet.");
+  if (!args.finalizeOnly) {
+    const outdated = ready.filter(region => state.regions[region.id]?.extractSchema !== OSM_EXTRACTION_SCHEMA_VERSION);
+    if (outdated.length) {
+      if (outOfTime()) {
+        log(`Waiting for ${outdated.length} schema upgrades before rebuilding search shards.`);
+        return;
+      }
+      throw new Error(`Cannot build from outdated extraction schemas in ${outdated.length} regions. Resume acquisition first.`);
+    }
+  }
   // Bring-up gate: stats must cover the FULL region set before any shard
   // builds, or every night's newly acquired corpora would change the region
   // set, regenerate the stats, and invalidate all previously built shards.
@@ -2693,7 +2660,7 @@ async function main() {
     if (plan.noop) {
       // Upstream churn without any place-document change (metadata-only OSM
       // edits): mark current without touching the index.
-      entry.builtFingerprint = shardFingerprint(region, state);
+      advanceUnchangedBuild(entry, shardFingerprint(region, state));
       entry.builtContentFingerprint = shardContentFingerprint(region, state);
       entry.builtRangefindVersion = RANGEFIND_VERSION;
       entry.builtRangefindBuilderVersion = RANGEFIND_BUILDER_VERSION;
@@ -2723,7 +2690,7 @@ async function main() {
       entry.builtStats = statsFingerprint();
       entry.deletedPending = plan.update ? plan.deletedPending : 0;
       // Deltas leave the local copy partial when cleanup already ran; only
-      // a full rebuild guarantees a complete local mirror (prune-safe).
+      // a full rebuild guarantees a complete local mirror.
       if (!plan.update) entry.localComplete = true;
       entry.cleaned = false;
       saveState(state);
@@ -2817,7 +2784,12 @@ async function main() {
       if (entry.uploadedFingerprint === entry.builtFingerprint) {
         if (await remoteHasShard(store, region)) {
           // Already published; reclaim disk if a previous run kept artifacts.
-          if (!args.keepArtifacts && !entry.cleaned) await cleanupRegion(region, state);
+          // A refreshed corpus may compare equal to the current shard. It
+          // still owns a pending snapshot even if the old build was cleaned.
+          // Never promote pending data for a build deferred by the deadline.
+          if (!args.keepArtifacts && (!entry.cleaned || regionFreshCorpusInput(region))) {
+            await cleanupRegion(region, state);
+          }
           continue;
         }
         if (entry.localComplete !== true) {
@@ -2832,8 +2804,6 @@ async function main() {
         }
         log(`${region.id}: shard missing on remote — re-uploading from local copy.`);
       }
-      // Prune requires a complete local mirror (fresh full rebuild): deleting
-      // remote extras from a partial local copy would delete live packs.
       await uploadAndCleanupShard(region, state, store, args);
     }
     const allUploaded = built.length === rootCandidates.length && built.every(region => {
@@ -2842,7 +2812,7 @@ async function main() {
     });
     if (allUploaded) {
       updateProgress("publishing", null, built.length, built.length);
-      await uploadRoot(store, args);
+      await uploadRoot(store);
       state.rootPublishedAt = new Date().toISOString();
       state.publishedRoot = {
         shards: rootManifest.shards.length,

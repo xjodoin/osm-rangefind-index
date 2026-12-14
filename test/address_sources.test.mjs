@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -285,6 +285,15 @@ test("OpenAddresses streams authenticated jobs into compressed worldwide partiti
       assert.equal(authorization, "Bearer secret-test-token");
       if (init.redirect === "manual") return new Response(null, { status: 302, headers: { location: "https://cdn.example.test/job.gz" } });
       const jsonl = `${features.map(feature => JSON.stringify(feature)).join("\n")}\n`;
+      if (calls.length === 3) {
+        // The CDN disconnects after a partial response. Retry just this job.
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(gzipSync(jsonl).subarray(0, 32));
+            setImmediate(() => controller.error(new Error("socket closed")));
+          }
+        }));
+      }
       return new Response(gzipSync(jsonl), { status: 200 });
     };
     const prepared = await prepareAddressSource(source, { root, fetchSource, timeoutMs: 1000 });
@@ -310,7 +319,18 @@ test("OpenAddresses streams authenticated jobs into compressed worldwide partiti
     assert.equal(record.country, "CA");
     assert.match(record.url, /sources\/ca\/qc\/test\.json$/u);
     assert.equal(quebec.compression, "gzip");
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 4);
+
+    const progress = join(root, source.id, "partitions.partial");
+    await mkdir(progress, { recursive: true });
+    await writeFile(join(progress, "partitions.progress.json"), JSON.stringify({
+      source: prepared.identity, completed: ["123:1785700000000"]
+    }));
+    const meta = JSON.parse(await readFile(prepared.path, "utf8"));
+    await writeFile(prepared.path, JSON.stringify({ ...meta, checkedAt: "2020-01-01T00:00:00Z" }));
+    await prepareAddressSource(source, { root, fetchSource, timeoutMs: 1000 });
+    assert.equal(calls.length, 5, "an expired catalog with a matching checkpoint only needs an auth probe");
+    assert.equal(calls.at(-1).redirect, "manual");
   } finally {
     if (priorToken == null) delete process.env.OPENADDRESSES_TEST_TOKEN;
     else process.env.OPENADDRESSES_TEST_TOKEN = priorToken;

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  advanceUnchangedBuild,
+  canCleanupPublishedBuild,
   buildContentFingerprint,
   buildShardFingerprint,
   previouslyBuiltBuilderVersion,
@@ -82,4 +84,24 @@ test("region-scoped production builds reuse planet scoring stats", () => {
   assert.equal(shouldReuseFrozenStats({ regionScoped: true, partial: false }), true);
   assert.equal(shouldReuseFrozenStats({ regionScoped: true, partial: true }), false);
   assert.equal(shouldReuseFrozenStats({ regionScoped: false, partial: false }), false);
+});
+
+test("a zero delta carries forward verified artifacts and schedules snapshot cleanup", () => {
+  const entry = { builtFingerprint: "a", uploadedFingerprint: "a", termSetFingerprint: "a",
+    suggestSetFingerprint: "older", cleaned: true };
+  advanceUnchangedBuild(entry, "b");
+  assert.deepEqual(entry, { builtFingerprint: "b", uploadedFingerprint: "b", termSetFingerprint: "b",
+    suggestSetFingerprint: "older", cleaned: false });
+  entry.uploadedFingerprint = "a";
+  advanceUnchangedBuild(entry, "c");
+  assert.equal(entry.uploadedFingerprint, "a");
+});
+
+test("cleanup never promotes an unbuilt, unpublished or newer pending corpus", () => {
+  const entry = { builtFingerprint: "one", uploadedFingerprint: "one", cleaned: true };
+  assert.equal(canCleanupPublishedBuild({}, undefined), false);
+  assert.equal(canCleanupPublishedBuild(entry, "two"), false);
+  assert.equal(canCleanupPublishedBuild({ ...entry, uploadedFingerprint: "old" }, "one"), false);
+  advanceUnchangedBuild(entry, "two");
+  assert.equal(canCleanupPublishedBuild(entry, "two"), true);
 });

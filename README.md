@@ -164,8 +164,8 @@ The route lane is incremental and resumable at region/profile boundaries:
   from the catalog rather than blocking the planet run;
 - a region can set `roadIndexes: false` to remain fully searchable while being
   excluded from route extraction, federation, catalog totals, and completion;
-- the R2 garbage collector protects every catalog-referenced route prefix,
-  while update-time `--prune` removes superseded objects inside that prefix.
+- the R2 collector reads the catalog and verifies each binary route root
+  before marking old packs inside a live regional prefix for retirement.
 
 Run `npm run benchmark:roads` for a real-PBF end-to-end smoke benchmark. It
 downloads Liechtenstein into a temporary directory, exercises the production
@@ -250,8 +250,7 @@ npm run update -- --no-upload          # build everything locally
 npm run update -- --deadline 06:15    # stop cleanly before the workday
 npm run update -- --regions quebec    # limit to one region
 npm run status                         # what's built / uploaded / pending
-npm run update -- --prune             # occasional: delete unreferenced packs on R2
-npm run update:roads -- --prune       # publish roads without touching search shards or scoring stats
+npm run update:roads       # publish roads without touching search shards or scoring stats
 npm run gc:r2                          # dry-run manifest-aware R2 garbage collection
 npm run gc:r2 -- --apply              # track/delete objects after the grace period
 npm run refresh:root-lexicon           # stage a category-lexicon root refresh
@@ -265,7 +264,7 @@ publishes them into the complete existing root; it never replaces the planet
 root with a one-shard manifest. `--partial` is the explicit isolated
 bring-up mode.
 
-Use `npm run update:roads -- --prune` for the first road-index rollout after a
+Use `npm run update:roads` for the first road-index rollout after a
 search index is already complete. It bypasses address enrichment, search
 extraction, scoring stats, search builds, and the search root—even if the
 normal service command carries `--force-stats`. Later normal update cycles
@@ -374,23 +373,30 @@ unchanged root term/suggest routing artifacts.
 Publish ordering is reader-safe: shard packs upload before generation
 manifests, stable shard manifests publish last, and the root manifest uploads
 only after every built shard is fully durable.
-Old packs are left in place until a `--prune` run so in-flight readers on the
-previous manifest never 404. Regional road namespaces go one step further:
-`--prune` records superseded objects and deletes them only after they remain
-continuously unreferenced for seven days (`ROAD_OBJECT_PRUNE_GRACE_DAYS` can
-raise that window). This keeps R2 thin without breaking a catalog or graph
-that a long-lived client opened before the manifest flip.
+The updater accepts the legacy `--prune` flag but defers all remote deletions
+to `scripts/r2_gc.sh`. Local mirrors can be incomplete after a delta.
+A zero-document change carries forward confirmed uploads and sidecars.
+Pending corpus snapshots are promoted only for a matching published build.
 
-`scripts/r2_gc.sh` handles leftovers after local shard cleanup. It takes the
-same launcher lock as the indexer, marks immutable objects referenced by the
-live root/shard/generation manifests, and tracks everything else in
-`work/r2-gc-state.json`. An object must remain continuously unreferenced for
-seven days before `--apply` deletes it; its upload age alone is never enough.
-Binary autocomplete lexicon roots reference content-addressed hot lists
-transitively, so every live lexicon's sibling `authority/hot/` namespace is
-also protected even though those object names do not appear in manifest JSON.
-The weekly systemd timer runs Friday at 07:00 Montreal time. The first apply
-run only establishes the grace-period baseline, and every run writes
+The weekly collector shares the launcher lock. It reads the live search root
+and each generation's compact and full manifests. Full manifests include
+doc-value, sorting, filter and facet pack tables omitted by compact manifests.
+Local copies are reused only when their MD5 matches the single-part R2 ETag.
+Live hot-list directories, checksum sidecars and segment files stay protected.
+Route graphs retain the referenced root, names, portals and all packs from
+the verified binary root. Unsupported or mismatched graphs keep their whole
+prefix. Failed reads, corrupt roots or a changed publication abort the scan.
+
+Only recognized content-addressed binaries under index prefixes are candidates.
+The first apply after upgrading records a new baseline in
+`work/r2-gc-state.json` scoped to the bucket and prefix. Deletion needs a
+second scan at least seven days later. A renewed reference clears the
+candidate. A changed ETag, modification time or size restarts the clock.
+`--grace-days` can extend the window for all objects and
+`ROAD_OBJECT_PRUNE_GRACE_DAYS` can extend it for roads.
+Dry runs do not change candidate state or R2.
+The weekly systemd timer runs Friday at 07:00 Montreal time. Every completed
+scan writes
 `work/r2-gc-last-report.json` plus `logs/r2-gc.log`.
 
 ## Disk usage

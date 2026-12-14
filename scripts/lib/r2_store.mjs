@@ -202,6 +202,13 @@ export function createR2Store({
     return (await getTextWithMetadata(path)).text;
   }
 
+  async function getBytes(path) {
+    return limited(async () => {
+      const response = await s3.send(new GetObjectCommand({ Bucket: config.bucket, Key: keyOf(path) }));
+      return response.Body.transformToByteArray();
+    });
+  }
+
   async function getFile(path, localPath) {
     return limited(async () => {
       const response = await s3.send(new GetObjectCommand({ Bucket: config.bucket, Key: keyOf(path) }));
@@ -303,6 +310,7 @@ export function createR2Store({
     putFiles,
     getText,
     getTextWithMetadata,
+    getBytes,
     getFile,
     exists,
     listObjects,

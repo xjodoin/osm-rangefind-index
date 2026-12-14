@@ -17,6 +17,6 @@ fi
 
 printf '[%s] R2 GC starting: %s\n' "$(date --iso-8601=seconds)" "$*"
 if command -v ionice >/dev/null 2>&1; then
-  exec nice -n 19 ionice -c 3 node scripts/r2_gc.mjs "$@"
+  exec nice -n 19 ionice -c 3 node --max-old-space-size="${R2_GC_HEAP_MB:-6144}" scripts/r2_gc.mjs "$@"
 fi
-exec nice -n 19 node scripts/r2_gc.mjs "$@"
+exec nice -n 19 node --max-old-space-size="${R2_GC_HEAP_MB:-6144}" scripts/r2_gc.mjs "$@"
