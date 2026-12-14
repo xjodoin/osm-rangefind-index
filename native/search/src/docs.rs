@@ -151,7 +151,7 @@ impl Docs {
             let rows = &mut buf[..count * 46];
             std::io::Read::read_exact(&mut input, rows)?;
             compact.clear();
-            for row in rows.chunks_exact(46) {
+            for row in rows.as_chunks::<46>().0 {
                 for (offset, w) in [0, 2, 6, 10].into_iter().zip(widths) {
                     compact.extend_from_slice(&row[offset..offset + w]);
                 }
