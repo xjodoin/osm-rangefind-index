@@ -5,6 +5,8 @@ import csv, gzip, io, json, math, re, sys, unicodedata, zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 import duckdb
+from professions import TERMS, SPECIALISTS, bc_services, classify, enrich
+from registry import practices
 
 CATEGORIES = {
     "pharmacy": "pharmacy",
@@ -16,6 +18,25 @@ CATEGORIES = {
     "other": "dentist dental_clinic optician physiotherapist optometrist nursing_home hospice rehabilitation rehabilitation_center home_health_care physical_therapy occupational_therapy speech_therapy counselling psychotherapist midwife audiology audiologist podiatry",
 }
 TYPES = {word: t for t, words in CATEGORIES.items() for word in words.split()}
+for key in TERMS:
+    TYPES.setdefault(key, "specialist" if key in SPECIALISTS else "other")
+TYPES.update(
+    diagnostic_imaging="lab",
+    ultrasound_imaging="lab",
+    emergency_department="hospital",
+    behavioral_or_mental_health_clinic="clinic",
+    drugstore="pharmacy",
+)
+GENERIC = {
+    "health_care",
+    "medical_service",
+    "medical_service_organization",
+    "outpatient_care_facility",
+    "specialized_health_care",
+    "social_or_community_service",
+    "social_and_human_service",
+    "professional_service",
+}
 LABELS = dict(
     pharmacy="pharmacy pharmacie",
     hospital="hospital hopital",
@@ -122,6 +143,13 @@ class Directory:
             return
         if ref in self.rows:
             return
+        # Mapped parking operators and animal clinics can inherit human care tags.
+        if re.search(
+            r"\b(parking indigo|stationnement indigo|precise parklink|veterinary|"
+            r"veterinaires?|animal hospital|animal clinic|hopital pour animaux)\b",
+            norm(name),
+        ):
+            return
         if ref.startswith("ov:") and re.search(
             r"\b(glaxosmithkline|astrazeneca|pfizer canada|syndic|syndicat|employees union|fondation|foundation|auxiliary|wholesaler|ordre des|professional association)\b",
             norm(name),
@@ -155,9 +183,29 @@ class Directory:
             details=details,
             aliases=[LABELS[t], *[x for x in aliases if x]],
         )
+        key = contact.get("professional")
+        if not key and t == "pharmacy":
+            key = "pharmacy"
+        if not key and t == "family_doctor":
+            key = "family_practice"
+        if not key and t == "lab":
+            key = "laboratory"
+        enrich(row, key)
+        if ref.startswith("nppes:"):
+            self.rows[ref] = row
+            return
         matches = [r for r in self.nearby(t, row) if same(row, r)]
         if len(matches) == 1:
             old = matches[0]
+            if (
+                key
+                and old["details"].get("discipline")
+                and details.get("discipline") != old["details"]["discipline"]
+                and t in ("specialist", "other")
+            ):
+                self.rows[ref] = row
+                self.cells[t, int(lat * 500), int(lon * 250)].append(row)
+                return
             old["aliases"].extend([name, *row["aliases"]])
             prior = old["details"]
             prior["sources"].append(ref)
@@ -227,6 +275,11 @@ def provincial(d, folder):
                 r["ADDRESS_LINE_1"], r["ADDRESS_LINE_2"], r["COMMUNITY"], "ON", r["POSTAL_CODE"]
             ),
             [kind, r["FRENCH_NAME"], r["ENGLISH_NAME_ALT"], r["FRENCH_NAME_ALT"]],
+            professional={
+                "Nurse Practitioner-Led Clinic": "nurse_practitioner",
+                "Midwifery Clinic": "midwifery",
+                "Mental Health and Addiction Organization": "mental_health",
+            }.get(kind),
         )
 
 
@@ -253,17 +306,29 @@ def overture(d, folder):
         and (operating_status is null or operating_status='open')
         and len(sources)>0 and len(list_filter(sources, lambda x: x.license is distinct from 'CDLA-Permissive-2.0'))=0
         and taxonomy.primary in (select unnest(?)) order by confidence desc,id""",
-        [str(folder / "*.parquet"), list(TYPES)],
+        [str(folder / "*.parquet"), sorted(set(TYPES) | GENERIC)],
     ).fetchall()
-    for key, name, lat, lon, a, category, p, w, e in rows:
-        if TYPES[category] == "specialist" and any(
-            other != category and set(norm(name).split()).intersection(words.split() + [other])
-            for other, words in SPECIALTIES.items()
+    for ov_id, name, lat, lon, a, category, p, w, e in rows:
+        key = classify(norm(name), category)
+        if category in GENERIC:
+            if not key:
+                continue
+            category = key
+        if key in SPECIALISTS and TYPES[category] == "clinic":
+            category = key
+        if (
+            category in SPECIALTIES
+            and TYPES[category] == "specialist"
+            and any(
+                other != category
+                and set(norm(name).split()).intersection(words.split() + [other])
+                for other, words in SPECIALTIES.items()
+            )
         ):
             continue
         d.add(
             TYPES[category],
-            "ov:" + key,
+            "ov:" + ov_id,
             name,
             lat,
             lon,
@@ -277,7 +342,8 @@ def overture(d, folder):
                 if a["freeform"]
                 else ""
             ),
-            [category, SPECIALTIES.get(category), a["locality"]],
+            [category, a["locality"]],
+            professional=key,
             phone=p,
             website=w,
             email=e,
@@ -311,6 +377,7 @@ def osm(d, root):
                     r["lon"],
                     r.get("address"),
                     [category, r.get("city"), info.get("brand"), *(r.get("aliases") or [])],
+                    professional=classify(norm(r.get("name")), category),
                     phone=number,
                     website=info.get("website"),
                     hours=info.get("opening_hours"),
@@ -345,11 +412,15 @@ if __name__ == "__main__":
     provincial(d, folder)
     overture(d, folder)
     osm(d, root)
+    bc_services(d, folder, norm, join)
     corroborate(d, folder)
+    practices(d, folder, norm)
+    for row in d.rows.values():
+        row["aliases"] = list(dict.fromkeys(row["aliases"]))
     print(d.counts, Counter(r["type"] for r in d.rows.values()), file=sys.stderr)
     if any(
         d.counts[k] < v
-        for k, v in dict(on=10000, qc=1400, bc=1200, ov=10000, osm=10000).items()
+        for k, v in dict(on=10000, qc=1400, bc=1200, ov=45000, osm=10000, nppes=70).items()
     ):
         raise ValueError("Incomplete source coverage")
     for row in d.rows.values():

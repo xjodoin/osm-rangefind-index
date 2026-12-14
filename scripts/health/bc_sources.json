@@ -1,0 +1,8 @@
+{
+  "healthlinkbc-mhsu-health-services.csv": "https://catalogue.data.gov.bc.ca/dataset/2e469ff2-dadb-45ea-af9d-f5683a4b9465/resource/80942c66-bf34-4079-9b0b-e397032a2276/download/healthlinkbc-mhsu-health-services.csv",
+  "hlbc_hospitals.csv": "https://catalogue.data.gov.bc.ca/dataset/383eaf98-afd7-436a-9556-67ecf14f64a7/resource/5ff82cf4-0448-4063-804a-7321f0f2b4c6/download/hlbc_hospitals.csv",
+  "hlbc_emergencyrooms.csv": "https://catalogue.data.gov.bc.ca/dataset/88e982b2-0799-4e17-b000-9961ea05b0f0/resource/4b834874-089f-4512-b001-8534e597a1b6/download/hlbc_emergencyrooms.csv",
+  "hlbc_immunizationclinics.csv": "https://catalogue.data.gov.bc.ca/dataset/f49ebe46-6faf-4b5d-a21e-c19db5ec69d7/resource/77f6cc12-ec92-4ed2-8a3b-6f7cf7245607/download/hlbc_immunizationclinics.csv",
+  "hlbc_labs.csv": "https://catalogue.data.gov.bc.ca/dataset/401671c5-4fc4-4ffb-9e29-0cdc3c9433ba/resource/d3784b35-47aa-4acf-a281-a4087d6975c1/download/hlbc_labs.csv",
+  "hlbc_walkinclinics.csv": "https://catalogue.data.gov.bc.ca/dataset/5e2707c3-0aa4-4d2d-aedc-4dd0914b686a/resource/3ca6b086-c92b-4654-ae82-ff5723d00611/download/hlbc_walkinclinics.csv"
+}

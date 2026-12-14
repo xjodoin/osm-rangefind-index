@@ -25,6 +25,8 @@ file.write_text(json.dumps(checks))
 PY
 python scripts/health/collect.py "$stage/inputs" "$stage/osm" |
   "$binary" health "$stage/inputs" "$stage/output"
+# The installed native binary can predate source or attribution updates.
+python scripts/health/metadata.py "$stage/inputs" "$stage/output"
 python scripts/health/activate.py "$stage/output" "$base/current"
 # Only the publisher needs the R2 credentials.
 if [[ -f .env ]]; then

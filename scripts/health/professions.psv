@@ -1,0 +1,177 @@
+pharmacy drugstore|Pharmacy|Pharmacie|pharmacist pharmacien pharmacienne drug store
+family_practice general_practitioner family_medicine|Family medicine|Médecine de famille|family physician family doctor general practitioner primary care médecin généraliste omnipraticien omnipraticienne médecin de famille
+doctors_office doctor doctors|Medical practice|Cabinet médical|doctor physician médecin docteur docteure
+nursing|Nursing|Soins infirmiers|nurse infirmier infirmière
+registered_nurse|Registered nurse|Infirmière autorisée|infirmier autorisé infirmier clinicien infirmière clinicienne
+nurse_practitioner|Nurse practitioner|Infirmière praticienne spécialisée|infirmier praticien spécialisé IPS IPSPL
+practical_nurse|Licensed practical nurse|Infirmière auxiliaire|infirmier auxiliaire LPN
+psychiatric_nurse|Psychiatric nurse|Infirmière psychiatrique|infirmier psychiatrique
+physician_assistant|Physician assistant|Adjoint au médecin|adjointe au médecin physician associate
+pharmacy_technician|Pharmacy technician|Technicien en pharmacie|technicienne en pharmacie
+social_worker|Social worker|Travailleur social|travailleuse sociale travail social social work
+dietitian|Dietitian|Diététiste|dietician diététicien diététicienne nutritionniste diététique
+nutrition_service|Nutrition services|Services de nutrition|nutritionist nutritionniste
+psychology|Psychology|Psychologie|psychologist psychologue
+sports_psychology|Sports psychology|Psychologie du sport|sports psychologist psychologue sportif
+neuropsychology|Neuropsychology|Neuropsychologie|neuropsychologist neuropsychologue
+psychotherapy psychotherapist|Psychotherapy|Psychothérapie|psychotherapist psychothérapeute
+counseling counselling|Counselling|Relation d’aide|counselor counsellor counseling conseiller conseillère
+family_counseling marriage_or_relationship_counseling|Marriage and family therapy|Thérapie conjugale et familiale|family counselling couples therapist thérapeute conjugal familial
+sex_therapy|Sex therapy|Sexologie|sexologist sexologue
+behavior_analysis|Behaviour analysis|Analyse du comportement|behavior analyst analyste comportemental
+physical_therapy physiotherapist|Physiotherapy|Physiothérapie|physical therapist physiotherapist physiothérapeute physio
+occupational_therapy|Occupational therapy|Ergothérapie|occupational therapist ergothérapeute
+speech_therapy|Speech-language pathology|Orthophonie|speech therapist speech language pathologist orthophoniste SLP
+respiratory_therapy|Respiratory therapy|Inhalothérapie|respiratory therapist inhalothérapeute
+audiology audiologist|Audiology|Audiologie|audiologist audiologiste
+hearing_aid_store|Hearing aids|Audioprothèse|hearing aid practitioner audioprothésiste
+podiatry podiatrist|Podiatry|Podiatrie|podiatrist podiatre chiropodist podologue
+chiropractic chiropractor|Chiropractic|Chiropratique|chiropractor chiropraticien chiropraticienne chiropracteur
+osteopathic_medicine osteopath|Osteopathy|Ostéopathie|osteopath ostéopathe
+massage_therapy|Massage therapy|Massothérapie|massage therapist massothérapeute RMT
+acupuncture|Acupuncture|Acupuncture|acupuncturist acupuncteur acupunctrice
+naturopathic_medicine|Naturopathy|Naturopathie|naturopath naturopathe
+traditional_chinese_medicine|Traditional Chinese medicine|Médecine traditionnelle chinoise|TCM
+midwifery midwife|Midwifery|Pratique sage-femme|midwife midwives sage femme sages femmes
+doula_service|Doula|Accompagnement à la naissance|birth doula accompagnante
+optometry optometrist|Optometry|Optométrie|optometrist optométriste
+optician|Optician|Opticien|opticienne dispensing optician
+orthotics|Orthotics|Orthèses|orthotist orthésiste
+prosthetics|Prosthetics|Prothèses|prosthetist prothésiste
+kinesiology|Kinesiology|Kinésiologie|kinesiologist kinésiologue
+athletic_therapy|Athletic therapy|Thérapie du sport|athletic therapist thérapeute du sport
+recreational_therapy|Recreation therapy|Récréothérapie|recreation therapist récréothérapeute
+genetic_counselling|Genetic counselling|Conseil génétique|genetic counselor conseiller conseillère en génétique
+paramedic ambulance_or_ems_service|Emergency medical services|Services préhospitaliers|paramedic paramédic ambulancier ambulancière ambulance
+laboratory_testing laboratory medical_lab|Medical laboratory|Laboratoire médical|blood tests prises de sang lab analyses prélèvements
+lab_technologist|Medical laboratory technologist|Technologiste médical|technologue de laboratoire
+medical_imaging_technologist|Medical radiation technologist|Technologue en imagerie médicale|radiation therapist technologue en radiothérapie
+sonographer|Sonographer|Échographiste|medical sonography échographie
+dental_clinic dentist general_dentistry|Dentistry|Dentisterie|dentist dentiste dental clinic clinique dentaire chirurgien dentiste
+dental_hygiene|Dental hygiene|Hygiène dentaire|dental hygienist hygiéniste dentaire
+dental_assistant|Dental assistant|Assistant dentaire|assistante dentaire
+denturist|Denturism|Denturologie|denturist denturologiste
+orthodontics|Orthodontics|Orthodontie|orthodontist orthodontiste braces
+endodontics|Endodontics|Endodontie|endodontist endodontiste root canal traitement de canal
+periodontics|Periodontics|Parodontie|periodontist parodontiste
+prosthodontics|Prosthodontics|Prosthodontie|prosthodontist prosthodontiste
+pediatric_dentistry|Pediatric dentistry|Dentisterie pédiatrique|pediatric dentist dentiste pour enfants pédodontiste
+cosmetic_dentistry|Cosmetic dentistry|Dentisterie esthétique|cosmetic dentist dentiste esthétique
+oral_and_maxillofacial_surgery|Oral and maxillofacial surgery|Chirurgie buccale et maxillo-faciale|oral surgeon chirurgien maxillofacial
+oral_pathology|Oral pathology|Pathologie buccale|oral pathologist pathologiste buccal
+oral_medicine|Oral medicine|Médecine buccale|oral specialist spécialiste buccal
+dental_public_health|Dental public health|Santé dentaire publique|community dentist dentiste communautaire
+dental_radiology|Oral radiology|Radiologie buccale|oral radiologist radiologiste buccal
+physician|Physician|Médecin|doctor docteur docteure général médecine
+emergency_department|Emergency department|Service des urgences|emergency room urgences
+walk_in_clinic|Walk-in clinic|Clinique sans rendez-vous|walk in sans rendez vous
+immunization|Immunization|Vaccination|vaccine immunisation vaccins
+mental_health behavioral_or_mental_health_clinic|Mental health services|Services de santé mentale|mental health santé mentale
+diagnostic_imaging|Diagnostic imaging|Imagerie médicale|radiologie radiology imagerie diagnostique
+addiction_rehabilitation_center abuse_and_addiction_treatment_center alcohol_and_drug_treatment_center|Addiction services|Services de dépendance|substance use dépendances toxicomanie
+home_health_care|Home care|Soins à domicile|home health aide aide à domicile préposé aux bénéficiaires
+rehabilitation rehabilitation_center|Rehabilitation|Réadaptation|rééducation rehabilitation centre
+hospice|Hospice|Maison de soins palliatifs|palliative care soins palliatifs
+nursing_home|Nursing home|Centre de soins de longue durée|long term care chsld
+ultrasound_imaging|Ultrasound|Échographie|sonography
+!specialist
+cardiology|Cardiology|Cardiologie|cardiologist cardiologue cardiologiste heart specialist
+pediatric_cardiology|Pediatric cardiology|Cardiologie pédiatrique|pediatric cardiologist cardiologue pédiatrique paediatric cardiologist
+dermatology|Dermatology|Dermatologie|dermatologist dermatologue dermatologiste skin specialist
+psychiatry|Psychiatry|Psychiatrie|psychiatrist psychiatre
+child_psychiatry|Child and adolescent psychiatry|Psychiatrie de l’enfant et de l’adolescent|child psychiatrist pédopsychiatre pédopsychiatrie
+geriatric_psychiatry|Geriatric psychiatry|Gérontopsychiatrie|geriatric psychiatrist gérontopsychiatre
+forensic_psychiatry|Forensic psychiatry|Psychiatrie légale|forensic psychiatrist psychiatre légiste
+neurology|Neurology|Neurologie|neurologist neurologue
+pediatric_neurology|Pediatric neurology|Neurologie pédiatrique|pediatric neurologist neuropédiatre neurologue pédiatrique
+radiology|Diagnostic radiology|Radiologie diagnostique|radiologist radiologue radiologiste
+interventional_radiology|Interventional radiology|Radiologie interventionnelle|interventional radiologist radiologue interventionnel
+oncology|Medical oncology|Oncologie médicale|oncologist oncologue oncologiste cancérologue cancer
+radiation_oncology|Radiation oncology|Radio-oncologie|radiation oncologist radio-oncologue
+surgical_oncology|Surgical oncology|Chirurgie oncologique|surgical oncologist chirurgien oncologue
+ophthalmology retina_services refractive_surgery_or_lasik|Ophthalmology|Ophtalmologie|ophthalmologist ophtalmologiste ophtalmologue ophtalmo
+otology|Otology|Otologie|otologist otologiste
+ear_nose_and_throat|Otolaryngology|Oto-rhino-laryngologie|otolaryngologist otorhinolaryngologist oto rhino laryngologiste ORL ENT otorhinolaryngologie
+urology|Urology|Urologie|urologist urologue
+gastroenterology|Gastroenterology|Gastroentérologie|gastroenterologist gastroentérologue gastro entérologie gastro entérologue
+hepatology|Hepatology|Hépatologie|hepatologist hépatologue
+hematology|Hematology|Hématologie|hematologist haematologist hématologue hématologiste
+rheumatology|Rheumatology|Rhumatologie|rheumatologist rhumatologue
+allergy_and_immunology|Clinical immunology and allergy|Immunologie clinique et allergologie|allergist immunologist allergologue allergiste immunologiste
+internal_medicine|Internal medicine|Médecine interne|internist interniste
+endocrinology|Endocrinology and metabolism|Endocrinologie et métabolisme|endocrinologist endocrinologue diabetes diabète diabétologue
+pulmonology|Respirology|Pneumologie|pulmonologist pulmonology respirologist pneumologue lung
+nephrology|Nephrology|Néphrologie|nephrologist néphrologue renal kidney rénale
+obstetrics_and_gynecology|Obstetrics and gynecology|Obstétrique et gynécologie|obstetrician gynecologist gynaecologist gynécologue obstétricien obstétricienne OBGYN
+pediatrician pediatric_clinic pediatrics|Pediatrics|Pédiatrie|pediatrician paediatrician paediatrics pédiatre
+orthopedic_surgery orthopedics|Orthopedic surgery|Chirurgie orthopédique|orthopedics orthopedic surgeon orthopaedic surgeon orthopedist orthopédiste orthopédie chirurgien
+plastic_and_reconstructive_surgery cosmetic_surgery|Plastic surgery|Chirurgie plastique|plastic surgeon chirurgien plasticien chirurgienne plasticienne reconstructive esthétique
+surgery general_surgery|General surgery|Chirurgie générale|general surgeon chirurgien chirurgienne
+neurosurgery|Neurosurgery|Neurochirurgie|neurosurgeon neurochirurgien neurochirurgienne
+vascular_surgery|Vascular surgery|Chirurgie vasculaire|vascular surgeon chirurgien vasculaire
+cardiac_surgery|Cardiac surgery|Chirurgie cardiaque|cardiac surgeon chirurgien cardiaque
+thoracic_surgery|Thoracic surgery|Chirurgie thoracique|thoracic surgeon chirurgien thoracique
+pediatric_surgery|Pediatric surgery|Chirurgie pédiatrique|pediatric surgeon chirurgien pédiatrique
+colorectal_surgery proctology|Colorectal surgery|Chirurgie colorectale|colorectal surgeon proctologist proctologue proctologie chirurgien colorectal
+anesthesiology|Anesthesiology|Anesthésiologie|anesthesiologist anaesthetist anesthetist anesthésiste anesthésiologiste
+pain_management|Pain medicine|Médecine de la douleur|pain specialist clinique douleur
+sports_medicine|Sports medicine|Médecine du sport|sports physician médecin sportif
+occupational_medicine|Occupational medicine|Médecine du travail|occupational physician médecin du travail
+sleep_medicine|Sleep medicine|Médecine du sommeil|sleep specialist spécialiste sommeil
+infectious_disease|Infectious diseases|Maladies infectieuses|infectiologist infectiologue infectiologie
+geriatrics|Geriatric medicine|Gériatrie|geriatrician gériatre
+physical_medicine|Physical medicine and rehabilitation|Médecine physique et réadaptation|physiatrist physiatre physiatrie physiatry
+emergency_medicine|Emergency medicine|Médecine d’urgence|emergency physician urgentologue urgentiste
+critical_care|Critical care medicine|Médecine de soins intensifs|intensivist intensiviste ICU
+pathology|Pathology|Pathologie|pathologist pathologiste
+anatomical_pathology|Anatomical pathology|Anatomopathologie|anatomical pathologist anatomopathologiste
+neuropathology|Neuropathology|Neuropathologie|neuropathologist neuropathologiste
+forensic_pathology|Forensic pathology|Pathologie judiciaire|forensic pathologist médecin légiste
+hematopathology|Hematological pathology|Pathologie hématologique|hematopathologist hématopathologiste
+medical_microbiology|Medical microbiology|Microbiologie médicale|medical microbiologist microbiologiste médical
+medical_biochemistry|Medical biochemistry|Biochimie médicale|medical biochemist biochimiste médical
+medical_genetics|Medical genetics and genomics|Génétique médicale et génomique|medical geneticist généticien généticienne
+nuclear_medicine|Nuclear medicine|Médecine nucléaire|nuclear physician médecin nucléiste
+preventive_medicine|Public health and preventive medicine|Santé publique et médecine préventive|public health physician médecin santé publique
+palliative_medicine|Palliative medicine|Médecine palliative|palliative care soins palliatifs
+addiction_medicine|Addiction medicine|Médecine des dépendances|addiction specialist toxicomanie addictologie
+neonatal_medicine|Neonatal perinatal medicine|Médecine néonatale et périnatale|neonatologist néonatologiste néonatologie
+maternal_fetal_medicine|Maternal fetal medicine|Médecine maternelle et fœtale|perinatologist périnatologiste foetale
+reproductive_endocrinology|Reproductive endocrinology and infertility|Endocrinologie de la reproduction et infertilité|fertility specialist spécialiste fertilité
+gynecologic_oncology|Gynecologic oncology|Oncologie gynécologique|gynecologic oncologist gynécologue oncologue
+clinical_pharmacology|Clinical pharmacology and toxicology|Pharmacologie clinique et toxicologie|pharmacologist toxicologist pharmacologue toxicologue
+adolescent_medicine|Adolescent medicine|Médecine de l’adolescence|adolescent health santé adolescents
+developmental_pediatrics|Developmental pediatrics|Pédiatrie du développement|developmental pediatrician pédiatre du développement
+pediatric_hematology_oncology|Pediatric hematology oncology|Hématologie oncologie pédiatrique|pediatric hematologist oncologist hématologue oncologue pédiatrique
+advanced_heart_failure|Advanced heart failure|Insuffisance cardiaque avancée|heart failure cardiologist cardiologue insuffisance cardiaque
+cardiac_electrophysiology|Cardiac electrophysiology|Électrophysiologie cardiaque|electrophysiologist électrophysiologiste rythmologue
+interventional_cardiology|Interventional cardiology|Cardiologie interventionnelle|interventional cardiologist cardiologue interventionnel
+general_internal_medicine|General internal medicine|Médecine interne générale|general internist interniste général
+clinical_immunology|Clinical immunology|Immunologie clinique|clinical immunologist immunologiste clinique
+clinical_immunology_lab|Clinical immunology laboratory|Immunologie clinique de laboratoire|immunopathology immunopathologie
+clinical_pharmacology_toxicology|Medical toxicology|Toxicologie médicale|medical toxicologist toxicologue médical
+critical_care_pediatrics|Pediatric critical care|Soins intensifs pédiatriques|pediatric intensivist intensiviste pédiatrique
+pediatric_emergency_medicine|Pediatric emergency medicine|Médecine d’urgence pédiatrique|pediatric emergency physician urgentologue pédiatrique
+pediatric_radiology|Pediatric radiology|Radiologie pédiatrique|pediatric radiologist radiologue pédiatrique
+pediatric_pathology|Pediatric pathology|Pathologie pédiatrique|pediatric pathologist pathologiste pédiatrique
+pediatric_endocrinology|Pediatric endocrinology|Endocrinologie pédiatrique|pediatric endocrinologist endocrinologue pédiatrique
+pediatric_gastroenterology|Pediatric gastroenterology|Gastroentérologie pédiatrique|pediatric gastroenterologist gastroentérologue pédiatrique
+pediatric_nephrology|Pediatric nephrology|Néphrologie pédiatrique|pediatric nephrologist néphrologue pédiatrique
+pediatric_rheumatology|Pediatric rheumatology|Rhumatologie pédiatrique|pediatric rheumatologist rhumatologue pédiatrique
+pediatric_respirology|Pediatric respirology|Pneumologie pédiatrique|pediatric pulmonologist pneumologue pédiatrique
+pediatric_infectious_diseases|Pediatric infectious diseases|Maladies infectieuses pédiatriques|pediatric infectious disease infectiologue pédiatrique
+pediatric_urology|Pediatric urology|Urologie pédiatrique|pediatric urologist urologue pédiatrique
+neuroradiology|Neuroradiology|Neuroradiologie|neuroradiologist neuroradiologue
+neuroendovascular|Neurointervention|Neuroradiologie interventionnelle|neurointerventional neuroradiologie
+gynaecologic_reproductive_endocrinology|Gynecologic reproductive endocrinology and infertility|Endocrinologie gynécologique de la reproduction et infertilité|assisted reproduction procréation assistée
+gynecologic_reconstructive_surgery|Urogynecology|Urogynécologie|urogynecologist urogynécologue pelvic reconstructive surgery chirurgie pelvienne
+general_pathology|General pathology|Pathologie générale|general pathologist pathologiste général
+laboratory_medicine|Laboratory medicine|Médecine de laboratoire|laboratory physician médecin de laboratoire
+clinical_investigator|Clinician investigator|Clinicien chercheur|clinical investigator clinicienne chercheuse
+medical_oncology|Medical oncology|Oncologie médicale|medical oncologist oncologue médical
+transfusion_medicine|Transfusion medicine|Médecine transfusionnelle|blood transfusion sanguine
+transplantation|Transplant medicine|Médecine de transplantation|organ transplant greffe
+care_elderly|Care of the elderly|Soins aux personnes âgées|elder care soins aux aînés
+hospital_medicine|Hospital medicine|Médecine hospitalière|hospitalist hospitaliste
+family_practice_anesthesia|Family practice anesthesia|Anesthésie en médecine familiale|family practice anaesthesia anesthésie familiale
+enhanced_surgical_skills|Enhanced surgical skills|Compétences avancées en chirurgie|family practice surgery chirurgie familiale

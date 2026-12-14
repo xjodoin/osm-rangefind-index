@@ -65,3 +65,30 @@ Run against the local test database from GreyBox-A to verify all resource types.
 ```sh
 TEST_RANGEFIND_HEALTH=1 python manage.py test account.tests.tests_commonresource account.tests.tests_patientresource --keepdb --noinput
 ```
+
+## Professional search
+
+The weekly refresh also fetches the six HealthLink BC files in
+`bc_sources.json` and extracts Canadian individual practice addresses
+from the latest monthly CMS NPPES V2 file. Allow additional space for the
+compressed CMS archive. An active entry needs a recognized credential,
+a matching postal code, civic number and street token at a known site,
+and geographically consistent matches. Contacts are never copied from
+the site to an individual. The upstream registry is US-based and misses
+most Canadian providers. No provincial regulator login or restricted
+provider registry is used. See [source notices](NOTICE.md).
+
+`professions.psv` contains category keys, English and French display names
+and searchable aliases. The marker separates specialist categories.
+Service labels can be derived from site names and categories. Only
+individual registry rows carry the practitioner flag. Never use a service
+match to infer a particular practitioner's specialty or availability.
+
+To benchmark a frozen release from GreyBox-A, supply a directory with
+manifest.json and the seven files named by type, e.g. other.json.gz.
+The professional benchmark verifies the manifest hashes before ranking.
+
+```sh
+PYTHONPATH=. python ../osm-rangefind-index/scripts/health/benchmark_professions.py "$SNAPSHOT"
+PYTHONPATH=. python ../osm-rangefind-index/scripts/health/benchmark.py "$SNAPSHOT" "$BASELINE"
+```

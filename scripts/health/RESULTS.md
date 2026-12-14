@@ -47,3 +47,26 @@ To repeat from GreyBox-A with the frozen local sample, run
 ```sh
 PYTHONPATH=. .venv/bin/python ../osm-rangefind-index/scripts/health/benchmark.py rangefind-health ../osm-rangefind-index/work/health-evaluation/baseline.ndjson
 ```
+
+## Bilingual professional search, 2026-12-14
+
+The CDN snapshot built at 18:14:02 UTC contains 88,652 Canadian listings.
+77,017 have bilingual discipline labels. The 176 vocabulary entries cover
+professions, specialties and service categories, with 106 distinct English
+labels represented. Results include sites and organizations. Only 149 rows
+are individual NPPES practitioners with matched Canadian business locations.
+
+- Across the 20 English/French pairs in benchmark_professions.py the previous
+  index returned candidates for 33 of 40 searches, with seven pairs sharing
+  a listing anywhere in the candidate set. The new snapshot returned 40 of
+  40 and all 20 pairs shared a listing with the expected discipline in the
+  top ten near Montréal. Of 381 returned rows, 366 had the exact expected
+  label. This tests internal label consistency, not independent verification
+  of clinical services, proximity, active registration or availability.
+- All 149 individual entries were retrievable in the top ten by full name
+  at their own practice coordinates. This measures retrieval only.
+- 99 of 100 frozen OSM pharmacy listings were found by original name in
+  the top ten at matched coordinates. The fresh five-city sample of 100
+  returned 91 addresses, 81 phone numbers, 84 websites, 31 opening hours
+  and 32 emails. Opening hours remain less common than in the original
+  sample (46 of 100).

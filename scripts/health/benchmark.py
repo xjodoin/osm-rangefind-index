@@ -7,11 +7,15 @@ from pathlib import Path
 
 from django.conf import settings
 
-settings.configure(RANGEFIND_HEALTH_DIR=sys.argv[1])
-from account.services.rangefind import search
+settings.configure()
+from account.services import rangefind
 
 with gzip.open(Path(sys.argv[1]) / "pharmacy.json.gz") as stream:
-    entries = json.load(stream)["rows"]
+    index = json.load(stream)
+entries = index["rows"]
+# Pin both the lookup and ranking to the same snapshot.
+rangefind.load_partition = lambda kind: index if kind == "pharmacy" else None
+search = rangefind.search
 lookup = {key: row for row in entries for key in row["details"]["sources"]}
 original, matched, fresh = [], [], []
 hits = 0
