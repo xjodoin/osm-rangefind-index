@@ -40,7 +40,7 @@ pub const FIELDS: &[&str] = &[
     "geometry",
 ];
 
-fn value(data: &mut Vec<u8>, v: &Value) -> Result<()> {
+pub(crate) fn value(data: &mut Vec<u8>, v: &Value) -> Result<()> {
     match v {
         Value::Null => data.push(0),
         Value::Bool(false) => data.push(1),

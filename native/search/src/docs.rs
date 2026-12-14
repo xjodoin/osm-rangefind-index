@@ -1,5 +1,6 @@
 use crate::analysis::strings;
 use crate::binary::{object, Directory, Encode, Packs, Ptr};
+use crate::page_compression::{Batch, Pool};
 use anyhow::{Context, Result};
 use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
@@ -84,21 +85,116 @@ pub fn payload(doc: &Value, index: u32) -> Result<Value> {
     Ok(display)
 }
 
+const PAGE_SIZE: usize = 8;
+pub fn grouped(config: &Value) -> bool {
+    // Spatial capsules re-read individual display members in KD order.
+    config["docPageSize"] == PAGE_SIZE && config["overrides"]["geoCapsules"] != true
+}
+
+/// A generation must use the requested display layout. Directory presence
+/// alone is insufficient after an interrupted local prune.
+pub(crate) fn reusable(dir: &Path, docs: &Value, grouped: bool, remote: bool) -> bool {
+    let (folder, pointers) = if grouped {
+        let pages = &docs["pages"];
+        if !docs["pointers"].is_null()
+            || pages["page_size"] != PAGE_SIZE
+            || pages["encoding"] != "rfdocpagecols-v1"
+        {
+            return false;
+        }
+        ("docs/page-packs", &pages["pointers"])
+    } else {
+        if !docs["pages"].is_null() {
+            return false;
+        }
+        ("docs/packs", &docs["pointers"])
+    };
+    let Some(file) = pointers["file"].as_str() else {
+        return false;
+    };
+    let Some(packs) = pointers["pack_table"].as_array() else {
+        return false;
+    };
+    !packs.is_empty()
+        && (remote
+            || (dir.join(file).is_file()
+                && packs.iter().all(|name| {
+                    name.as_str()
+                        .is_some_and(|name| dir.join(folder).join(name).is_file())
+                })))
+}
+
+struct Pages {
+    fields: Vec<&'static str>,
+    columns: Vec<Vec<u8>>,
+    count: usize,
+    pool: Pool,
+}
+impl Pages {
+    fn new(config: &Value) -> Result<Self> {
+        let fields: Vec<_> = ["id", "title"]
+            .into_iter()
+            .chain(DISPLAY.iter().copied())
+            .collect();
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        let workers = config["docPageWorkers"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .map_or(available.saturating_sub(1).clamp(1, 4), |n| n as usize);
+        Ok(Self {
+            columns: vec![vec![]; fields.len()],
+            fields,
+            count: 0,
+            pool: Pool::new(workers)?,
+        })
+    }
+    fn add(&mut self, row: &Value) -> Result<Option<Batch>> {
+        for (column, &field) in self.columns.iter_mut().zip(&self.fields) {
+            crate::capsules::value(column, &row[field])?;
+        }
+        self.count += 1;
+        if self.count == PAGE_SIZE {
+            self.flush()
+        } else {
+            Ok(None)
+        }
+    }
+    fn flush(&mut self) -> Result<Option<Batch>> {
+        if self.count == 0 {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(16 + self.columns.iter().map(Vec::len).sum::<usize>());
+        bytes.extend_from_slice(b"RFPC");
+        bytes.seq(&[1, self.count, self.fields.len()]);
+        for col in &mut self.columns {
+            bytes.append(col);
+        }
+        self.count = 0;
+        self.pool.push(bytes)
+    }
+}
 pub struct Docs {
+    pages: Option<Pages>,
     rows: Packs,
     ids: GzEncoder<BufWriter<File>>,
     pointers: BufWriter<File>,
     maxima: [usize; 4],
 }
 impl Docs {
-    pub fn new(dir: &Path) -> Result<Self> {
-        let rows = Packs::new(dir.join("docs/packs"))?;
+    pub fn new(dir: &Path, config: &Value) -> Result<Self> {
+        let pages = grouped(config).then(|| Pages::new(config)).transpose()?;
+        let rows = Packs::new(dir.join(if pages.is_some() {
+            "docs/page-packs"
+        } else {
+            "docs/packs"
+        }))?;
         let ids = GzEncoder::new(
             BufWriter::new(File::create(dir.join("docs/id-map.jsonl.gz"))?),
             Compression::fast(),
         );
         let pointers = BufWriter::new(File::create(dir.join("_build/pointers"))?);
         Ok(Self {
+            pages,
             rows,
             ids,
             pointers,
@@ -108,7 +204,24 @@ impl Docs {
     pub fn add(&mut self, doc: &Value, index: u32) -> Result<()> {
         serde_json::to_writer(&mut self.ids, &(&doc["id"], index))?;
         self.ids.write_all(b"\n")?;
-        let p = self.rows.append_doc(&serde_json::to_vec(doc)?)?;
+        if let Some(pages) = self.pages.as_mut() {
+            if let Some(batch) = pages.add(doc)? {
+                self.store_pages(batch)?;
+            }
+            Ok(())
+        } else {
+            let p = self.rows.append_doc(&serde_json::to_vec(doc)?)?;
+            self.pointer(p)
+        }
+    }
+    fn store_pages(&mut self, batch: Batch) -> Result<()> {
+        for (raw, bytes) in batch {
+            let p = self.rows.append_compressed(&bytes, raw)?;
+            self.pointer(p)?;
+        }
+        Ok(())
+    }
+    fn pointer(&mut self, p: Ptr) -> Result<()> {
         for (max, value) in self.maxima.iter_mut().zip([p.pack, p.start, p.len, p.raw]) {
             *max = (*max).max(value);
         }
@@ -122,11 +235,37 @@ impl Docs {
         Ok(())
     }
     pub fn finish(mut self, dir: &Path, total: u32) -> Result<Value> {
+        let pages = self.pages.take();
+        let (fields, total, magic, folder, format, order) = if let Some(mut pages) = pages {
+            if let Some(batch) = pages.flush()? {
+                self.store_pages(batch)?;
+            }
+            while let Some(batch) = pages.pool.drain()? {
+                self.store_pages(batch)?;
+            }
+            (
+                Some(pages.fields),
+                total.div_ceil(PAGE_SIZE as u32),
+                b"RFPG",
+                "docs/pages",
+                "rfdocpageptr-v1",
+                "doc-id-page",
+            )
+        } else {
+            (
+                None,
+                total,
+                b"RFPD",
+                "docs/pointers",
+                "rfdocptr-v1",
+                "doc-id",
+            )
+        };
         let table = self.rows.finish()?;
         self.ids.finish()?.flush()?;
         self.pointers.flush()?;
         drop(self.pointers);
-        let mut header = b"RFPD".to_vec();
+        let mut header = magic.to_vec();
         // Keep the scratch format fixed and compact it during the existing
         // copy into the content-addressed table. Widths apply to the whole shard.
         let widths = self.maxima.map(|n| width(n) as usize);
@@ -134,7 +273,7 @@ impl Docs {
         header.seq(&[1, total as usize]);
         header.seq(&widths);
         header.seq(&[32, stride]);
-        let parent = dir.join("docs/pointers");
+        let parent = dir.join(folder);
         fs::create_dir_all(&parent)?;
         let tmp = parent.join(".writing");
         let mut file = File::create(&tmp)?;
@@ -166,11 +305,24 @@ impl Docs {
         file.flush()?;
         drop(file);
         let digest = hex::encode(sha.finalize());
-        let name = format!("docs/pointers/0000.{}.bin.gz", &digest[..24]);
+        let name = format!("{folder}/0000.{}.bin.gz", &digest[..24]);
         fs::rename(tmp, dir.join(&name))?;
-        Ok(
-            json!({"storage":"range-pack-v1","compression":"gzip-member","packs":table.len(),"pointers":{"format":"rfdocptr-v1","version":1,"count":total,"checksum_bytes":32,"recordBytes":stride,"widths":{"pack":widths[0],"offset":widths[1],"length":widths[2],"logicalLength":widths[3]},"dataOffset":header.len(),"file":name,"order":"doc-id","content_hash":digest,"immutable":true,"bytes":header.len()+total as usize*stride,"pack_table":table}}),
-        )
+        let pointers = json!({"format":format,"version":1,"count":total,"checksum_bytes":32,"recordBytes":stride,
+            "widths":{"pack":widths[0],"offset":widths[1],"length":widths[2],"logicalLength":widths[3]},
+            "dataOffset":header.len(),"file":name,"order":order,"content_hash":digest,"immutable":true,
+            "bytes":header.len()+total as usize*stride,"pack_table":table});
+        let mut docs =
+            json!({"storage":"range-pack-v1","compression":"gzip-member","packs":table.len()});
+        if let Some(fields) = fields {
+            docs["packs"] = json!(0);
+            docs["pages"] = json!({
+                "storage":"range-pack-v1","format":"rfdocpage-v1","encoding":"rfdocpagecols-v1","compression":"gzip-member",
+                "fields":fields,"page_size":PAGE_SIZE,"max_overfetch_docs":16,"pointers":pointers,"packs":table.len()
+            });
+        } else {
+            docs["pointers"] = pointers;
+        }
+        Ok(docs)
     }
 }
 

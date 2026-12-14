@@ -135,6 +135,9 @@ impl Packs {
     }
     fn append_member(&mut self, b: &[u8], small_doc: bool) -> Result<Ptr> {
         let data = compress_member(b, small_doc);
+        self.append_compressed(&data, b.len())
+    }
+    pub(crate) fn append_compressed(&mut self, data: &[u8], raw: usize) -> Result<Ptr> {
         if self.used + data.len() > self.limit {
             self.flush()?;
         }
@@ -144,14 +147,14 @@ impl Packs {
                 File::create(self.dir.join(".writing"))?,
             ));
         }
-        self.current.as_mut().unwrap().write_all(&data)?;
-        self.hash.update(&data);
+        self.current.as_mut().unwrap().write_all(data)?;
+        self.hash.update(data);
         let ptr = Ptr {
             pack: self.table.len(),
             start: self.used,
             len: data.len(),
-            raw: b.len(),
-            hash: Sha256::digest(&data).into(),
+            raw,
+            hash: Sha256::digest(data).into(),
         };
         self.used += data.len();
         Ok(ptr)

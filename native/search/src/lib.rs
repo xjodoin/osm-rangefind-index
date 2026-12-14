@@ -4,7 +4,8 @@ mod capsules;
 mod docs;
 mod generations;
 mod geo;
-pub use generations::update;
+mod page_compression;
+pub use generations::{regroup, update};
 use sha2::{Digest, Sha256};
 mod runs;
 mod scoring;
@@ -16,6 +17,25 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::Path,
 };
+
+/// Immutable pack-table keys and their shard-relative directories.
+/// The docValueSidecars group uses full shard-relative paths. Other
+/// groups store only basenames within the corresponding directory.
+pub const PACK_GROUPS: &[(&str, &str)] = &[
+    ("docs", "docs/packs"),
+    ("terms", "terms/packs"),
+    ("postingBlocks", "terms/block-packs"),
+    ("docValues", "doc-values/packs"),
+    ("docValueSorted", "doc-values/sorted-packs"),
+    ("filterBitmaps", "filter-bitmaps/packs"),
+    ("authority", "authority/packs"),
+    ("facets", "facets/packs"),
+    ("geo", "geo/point-packs"),
+    ("geoCategoryCells", "geo/category-cells/packs"),
+    ("docPages", "docs/page-packs"),
+    ("queryBundles", "bundles/packs"),
+    ("docValueSidecars", "doc-values"),
+];
 
 fn scan(path: &Path, mut visitor: impl FnMut(u32, Value) -> Result<()>) -> Result<()> {
     scan_bytes(path, |index, line| {
@@ -81,7 +101,7 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         .tempdir_in(output.join("_build"))?;
     let mut postings = runs::Runs::new(stage.path().join("terms"))?;
     let mut authority = runs::Runs::new(stage.path().join("authority"))?;
-    let mut docs = docs::Docs::new(output)?;
+    let mut docs = docs::Docs::new(output, config)?;
     let mut columns = docs::Columns::new(output, stage.path())?;
     let mut filters = filters::Filters::new();
     let mut points = geo::Points::default();
@@ -134,6 +154,10 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         "rankPrior":{"field":"prominence","boost":0.45,"overfetch":4},
         "analysis":rangefind::analysis::default_analysis_profile(),
         "search":{"postingOrder":"doc-id","typo":{"mode":"main-index","trigger":"zero-or-weak","maxEdits":2,"maxTokenCandidates":8,"maxQueryPlans":5,"maxCorrectedSearches":3,"maxShardLookups":12}}});
+    if docs::grouped(config) {
+        manifest["features"]["docPages"] = json!(true);
+        manifest["features"]["denseDocPointers"] = json!(false);
+    }
     columns.finish(output, &mut manifest)?;
     filters.publish(output, &mut manifest)?;
     let size = config["overrides"]["geoLeafSize"].as_u64().unwrap_or(512) as usize;
@@ -159,21 +183,7 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
     // The object collector cannot inspect transitive references inside
     // compressed directories. Keep an exhaustive immutable inventory in
     // the full manifest, including pointer and checksum sidecars.
-    for (group, rel) in [
-        ("docs", "docs/packs"),
-        ("terms", "terms/packs"),
-        ("postingBlocks", "terms/block-packs"),
-        ("docValues", "doc-values/packs"),
-        ("docValueSorted", "doc-values/sorted-packs"),
-        ("filterBitmaps", "filter-bitmaps/packs"),
-        ("authority", "authority/packs"),
-        ("facets", "facets/packs"),
-        ("geo", "geo/point-packs"),
-        ("geoCategoryCells", "geo/category-cells/packs"),
-        ("docPages", "docs/page-packs"),
-        ("queryBundles", "bundles/packs"),
-        ("docValueSidecars", "doc-values"),
-    ] {
+    for &(group, rel) in PACK_GROUPS {
         let path = output.join(rel);
         let mut entries = vec![];
         if path.try_exists()? {

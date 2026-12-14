@@ -1,39 +1,74 @@
 //! External numeric sort. Documents with no value are deliberately omitted.
-//! The numeric bit pattern becomes an order-preserving, fixed-length key
-//! so the same bounded run merger can be used for all four reducers.
+//! The order-preserving key is a u64. Each spilled pair occupies 12 bytes
+//! before LZ4 compression and never allocates a string.
 use crate::{
     binary::{object, Encode, Packs},
-    runs::Runs,
+    runs::{External, Record},
 };
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::Path;
 
 const SIZE: usize = 512;
-fn key(value: f64) -> String {
-    let n = value.to_bits();
-    let bits = if n >> 63 == 1 { !n } else { n ^ (1 << 63) };
-    format!("{bits:016x}")
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
+struct Number {
+    key: u64,
+    doc: u32,
 }
-fn decode(k: &str) -> Result<f64> {
-    let bits = u64::from_str_radix(k, 16)?;
-    Ok(f64::from_bits(if bits >> 63 == 0 {
-        !bits
-    } else {
-        bits ^ (1 << 63)
-    }))
+impl Number {
+    const SIGN: u64 = 1 << 63;
+    fn new(doc: u32, value: f64) -> Self {
+        // Both signs of zero are equivalent. Ties always break by doc id.
+        let n = if value == 0. { 0 } else { value.to_bits() };
+        let key = if n & Self::SIGN != 0 {
+            !n
+        } else {
+            n ^ Self::SIGN
+        };
+        Self { key, doc }
+    }
+    fn value(self) -> f64 {
+        f64::from_bits(if self.key & Self::SIGN == 0 {
+            !self.key
+        } else {
+            self.key ^ Self::SIGN
+        })
+    }
 }
-pub struct NumericSort([Runs; 2]);
+impl Record for Number {
+    // The all-zero transformed key would decode as NaN, which is excluded.
+    const END: &'static [u8] = &[0; 12];
+    fn write(&self, out: &mut impl std::io::Write) -> Result<()> {
+        let mut bytes = [0u8; 12];
+        bytes[..8].copy_from_slice(&self.key.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.doc.to_le_bytes());
+        out.write_all(&bytes)?;
+        Ok(())
+    }
+    fn read(input: &mut impl std::io::Read) -> Result<Option<Self>> {
+        let mut bytes = [0u8; 12];
+        input.read_exact(&mut bytes)?;
+        Ok(if bytes == Self::END {
+            None
+        } else {
+            Some(Self {
+                key: u64::from_le_bytes(bytes[..8].try_into()?),
+                doc: u32::from_le_bytes(bytes[8..].try_into()?),
+            })
+        })
+    }
+}
+pub struct NumericSort([External<Number>; 2]);
 impl NumericSort {
     pub fn new(dir: &Path) -> Result<Self> {
         Ok(Self([
-            Runs::new(dir.join("population"))?,
-            Runs::new(dir.join("prominence"))?,
+            External::new(dir.join("population"))?,
+            External::new(dir.join("prominence"))?,
         ]))
     }
     pub fn add(&mut self, doc: u32, index: usize, value: f64) -> Result<()> {
         if index < 2 && value.is_finite() {
-            self.0[index].push(key(if value == 0. { 0. } else { value }), doc, 0)?;
+            self.0[index].insert(Number::new(doc, value))?;
         }
         Ok(())
     }
@@ -75,8 +110,8 @@ impl NumericSort {
                 rows.clear();
                 Ok(())
             };
-            runs.drain(|k, doc, _| {
-                rows.push((doc, decode(&k)?));
+            runs.consume(|row| {
+                rows.push((row.doc, row.value()));
                 if rows.len() >= SIZE {
                     flush(&mut rows)?;
                 }
@@ -107,6 +142,54 @@ impl NumericSort {
         }
         manifest["doc_value_sorted"] = json!({"storage":"range-pack-v1","compression":"gzip-member","missing_values":"omitted","directory_format":"rfdocvaluesortdir-v1","page_format":"rfdocvaluesortpage-v1","page_size":SIZE,"fields":fields});
         manifest["features"]["docValueSorted"] = json!(true);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_records_sort_spills_exactly_and_break_ties_by_id() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut runs = External::new(temp.path().join("binary"))?;
+        let mut expected = vec![];
+        let values = [
+            f64::MAX,
+            0.,
+            -0.,
+            f64::MIN,
+            -0.01,
+            100.0,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            100.0,
+            7.5,
+            7.500000000000001,
+        ];
+        for doc in (0u32..169).rev() {
+            let value = values[doc as usize % values.len()];
+            let row = Number::new(doc, value);
+            assert_eq!(row.value(), value);
+            let mut bytes = vec![];
+            row.write(&mut bytes)?;
+            assert_eq!(bytes.len(), 12);
+            assert_eq!(Number::read(&mut bytes.as_slice())?, Some(row));
+            assert!(Number::read(&mut &bytes[..11]).is_err());
+            runs.insert(row)?;
+            if doc % 2 == 0 {
+                runs.flush()?;
+            }
+            expected.push((doc, value));
+        }
+        expected.sort_by(|&(a, x), &(b, y)| x.partial_cmp(&y).unwrap().then(a.cmp(&b)));
+        let mut actual = vec![];
+        runs.consume(|row| {
+            actual.push((row.doc, row.value()));
+            Ok(())
+        })?;
+        assert_eq!(actual, expected);
         Ok(())
     }
 }

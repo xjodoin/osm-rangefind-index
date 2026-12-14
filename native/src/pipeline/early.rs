@@ -1,8 +1,109 @@
 //! Stream search packs for completed regions using the same frozen scoring
-//! baseline as the live index. Mutable metadata waits for the full-corpus
-//! drift check. Only region descriptors cross the worker boundary.
+//! baseline as the live index. Only region descriptors cross the worker boundary.
 use super::*;
+use crate::store::Previous;
 use std::sync::{mpsc, Condvar, Mutex};
+
+type Roots = Option<(Previous, Previous)>;
+
+// Publish a versioned manifest pair first. A failed conditional root write
+// leaves the previous shard reachable, including through cached root URLs.
+// Cross-region routing tables are only safe to switch as a complete set.
+fn publish(store: &Store, prior: &mut Roots, dir: &Path, k: &str, drift: f64) -> Result<()> {
+    let Some(pair) = prior.as_ref() else {
+        return Ok(());
+    };
+    let Some(bytes) = pair.1.bytes.as_ref() else {
+        return Ok(());
+    };
+    let mut root: Value = serde_json::from_slice(bytes)?;
+    if !root["text_routing"].is_null()
+        || !root["suggest_routing"].is_null()
+        || pair
+            .0
+            .bytes
+            .as_deref()
+            .map(serde_json::from_slice::<Value>)
+            .transpose()?
+            .as_ref()
+            != Some(&root)
+    {
+        return Ok(());
+    }
+    let compact = fs::read(dir.join("manifest.min.json"))?;
+    let m: Value = serde_json::from_slice(&compact)?;
+    if !m["generations"].is_null()
+        || m["analysis"] != rangefind::analysis::default_analysis_profile()
+        || m["meta"]["region"] != k
+    {
+        return Ok(());
+    }
+    let prefix = format!("shards/{k}");
+    let stem = format!("manifest.{}", &hash(&compact)[..24]);
+    let name = format!("{stem}.min.json");
+    let total = root["total"].as_u64().context("root count")?;
+    let frozen = root["scoring_stats"]["total"]
+        .as_u64()
+        .context("missing frozen total")?;
+    let entry = root["shards"]
+        .as_array_mut()
+        .context("root shards")?
+        .iter_mut()
+        .find(|s| id(s) == k)
+        .context("missing shard")?;
+    if entry["path"] != format!("{prefix}/") {
+        return Ok(());
+    }
+    let count = total
+        .checked_sub(entry["total"].as_u64().context("old count")?)
+        .and_then(|n| n.checked_add(m["total"].as_u64()?))
+        .context("invalid shard count")?;
+    if frozen.abs_diff(count) as f64 > drift * frozen as f64 {
+        return Ok(());
+    }
+    if entry["manifest"] != name {
+        store.send(
+            &format!("{prefix}/{stem}.json"),
+            fs::read(dir.join("manifest.json"))?,
+        )?;
+        store.send(&format!("{prefix}/{name}"), compact.clone())?;
+        entry["manifest"] = json!(name);
+        entry["total"] = m["total"].clone();
+        entry["features"] = json!({});
+        for key in ["facetSummaryUint32", "geoCapsules", "geoCategoryCells"] {
+            if m["features"][key] == true {
+                entry["features"][key] = json!(true);
+            }
+        }
+        root["total"] = json!(count);
+        root["built_at"] = json!(now());
+        let next = serde_json::to_vec(&root)?;
+        store.root(next.clone(), prior.take().unwrap())?;
+        let fresh = (
+            store.previous("manifest.json")?,
+            store.previous("manifest.min.json")?,
+        );
+        ensure!(
+            fresh.0.bytes.as_ref() == Some(&next) && fresh.1.bytes.as_ref() == Some(&next),
+            "concurrent root update"
+        );
+        *prior = Some(fresh);
+        eprintln!(
+            "[{}] published verified region {k} ({count} global documents)",
+            now()
+        );
+    }
+    // Direct regional readers still use the canonical names.
+    if store
+        .previous(&format!("{prefix}/manifest.min.json"))?
+        .bytes
+        .as_ref()
+        != Some(&compact)
+    {
+        store.upload_tree(dir, &prefix, Tree::SearchMetadata)?;
+    }
+    Ok(())
+}
 
 pub(super) struct Baseline {
     path: PathBuf,
@@ -105,6 +206,7 @@ impl Workers<'_, '_> {
     pub(super) fn stream_search(
         &self,
         baseline: Option<Baseline>,
+        prior: &mut Roots,
         mut ready: Vec<Value>,
         acquire: impl FnOnce(Option<&mpsc::SyncSender<Value>>, &Gate) -> Result<()>,
     ) -> Result<()> {
@@ -132,8 +234,19 @@ impl Workers<'_, '_> {
                     let k = id(&region);
                     let light = parallel::light_shard(&self.lock().db["regions"][k]);
                     gate.run(self, light, || {
-                        self.search(&region, &stats.path, &stats.key, true)
+                        let dir = self
+                            .search(&region, &stats.path, &stats.key, true)
                             .with_context(|| format!("staging search for {k}"))?;
+                        let drift = self.lock().config["statsDriftRatio"]
+                            .as_f64()
+                            .unwrap_or(0.1);
+                        publish(
+                            self.store.as_ref().context("missing store")?,
+                            prior,
+                            &dir,
+                            k,
+                            drift,
+                        )?;
                         self.finish(k)
                     })?;
                 }
@@ -208,10 +321,15 @@ mod tests {
             .is_none());
         let baseline = job.early_baseline(&ids, &root)?;
         assert!(baseline.is_some());
-        Workers::new(&mut job).stream_search(baseline, vec![regions[0].clone()], |tx, _| {
-            tx.unwrap().send(regions[1].clone())?;
-            Ok(())
-        })?;
+        Workers::new(&mut job).stream_search(
+            baseline,
+            &mut None,
+            vec![regions[0].clone()],
+            |tx, _| {
+                tx.unwrap().send(regions[1].clone())?;
+                Ok(())
+            },
+        )?;
         // Simulate a restart. Only content-addressed data has been uploaded.
         job.db = read(&job.work.join("state.json"))?;
         for r in &regions {
@@ -226,7 +344,8 @@ mod tests {
             assert!(!dir.join("docs/packs").exists());
             let key = format!("{prefix}/manifest.min.json");
             let compact = fs::read(dir.join("manifest.min.json"))?;
-            let pointer = serde_json::from_slice::<Value>(&compact)?["docs"]["pointers"]["file"]
+            let pointer = serde_json::from_slice::<Value>(&compact)?["docs"]["pages"]["pointers"]
+                ["file"]
                 .as_str()
                 .unwrap()
                 .to_owned();
@@ -235,9 +354,78 @@ mod tests {
                 .bytes
                 .is_some());
             assert_eq!(store.previous(&key)?.bytes.unwrap(), b"live");
+            // Simulate both upgrade paths. A pruned dense checkpoint
+            // migrates only documents. A missing facet must be repaired.
+            let identity = row["builtFingerprint"].clone();
+            let full = read(&dir.join("manifest.json"))?;
+            let facet = format!(
+                "{prefix}/facets/packs/{}",
+                full["object_store"]["pack_table"]["facets"][0]
+                    .as_str()
+                    .unwrap()
+            );
+            if k == "a" {
+                let corpus = job.pending(k);
+                stage(&dir, |tmp| {
+                    let m = rf_search::build(
+                        &corpus,
+                        tmp,
+                        &json!({"meta":{"region":k},"scoringStats":stats}),
+                    )?;
+                    save(&tmp.join("_build/identity.json"), &identity)?;
+                    store.upload_tree(tmp, &prefix, Tree::SearchPacks)?;
+                    prune_shard(tmp)?;
+                    Ok(m)
+                })?;
+                let bad = tempfile::tempdir()?;
+                assert!(rf_search::regroup(&dir, &job.pending("b"), bad.path()).is_err());
+                assert!(read(&dir.join("manifest.min.json"))?["docs"]["pointers"].is_object());
+            } else {
+                store
+                    .rt
+                    .block_on(store.backend.delete(&store.key(&facet)?))?;
+                assert!(!verify::inspect(&store, &dir, &prefix, &identity, false)?);
+            }
             let group = Workers::new(&mut job);
             group.search(r, &stats, &digest(&summary), true)?;
             assert_eq!(store.previous(&key)?.bytes.unwrap(), b"live");
+            let updated = read(&dir.join("manifest.min.json"))?;
+            assert_eq!(updated["docs"]["pages"]["pointers"]["file"], pointer);
+            assert!(!dir.join("docs/page-packs").exists());
+            assert!(store.previous(&facet)?.bytes.is_some());
+            let compact = fs::read(dir.join("manifest.min.json"))?;
+            let mut root = root.clone();
+            root["shards"] = json!([{"id":"a","path":"shards/a/","total":11},{"id":"b","path":"shards/b/","total":13}]);
+            for routed in [true, false] {
+                root["text_routing"] = if routed {
+                    json!({"root":"x"})
+                } else {
+                    Value::Null
+                };
+                for key in ["manifest.json", "manifest.min.json"] {
+                    store.send(key, serde_json::to_vec(&root)?)?;
+                }
+                let mut prior = Some((
+                    store.previous("manifest.json")?,
+                    store.previous("manifest.min.json")?,
+                ));
+                publish(&store, &mut prior, &dir, k, 0.1)?;
+                if routed {
+                    assert_eq!(store.previous(&key)?.bytes.unwrap(), b"live");
+                } else {
+                    let saved = prior.unwrap();
+                    assert_eq!(saved.0.bytes, saved.1.bytes);
+                    let live: Value = serde_json::from_slice(&saved.1.bytes.unwrap())?;
+                    assert_eq!(live["total"], if k == "a" { 25 } else { 23 });
+                    let name = live["shards"][usize::from(k == "b")]["manifest"]
+                        .as_str()
+                        .unwrap();
+                    assert_eq!(
+                        store.previous(&format!("{prefix}/{name}"))?.bytes.unwrap(),
+                        compact
+                    );
+                }
+            }
             group.build(r, &stats, &digest(&summary))?;
             assert_eq!(store.previous(&key)?.bytes.unwrap(), compact);
             assert!(job.base(k).is_file() && !job.pending(k).exists());

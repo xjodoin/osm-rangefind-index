@@ -4,6 +4,7 @@ mod downloads;
 mod early;
 mod parallel;
 mod resume;
+pub(crate) mod verify;
 use crate::{
     store::{Store, Tree},
     *,
@@ -544,6 +545,11 @@ impl Workers<'_, '_> {
                 remove(&data.join("address-candidates.jsonl.gz"))?;
             }
         }
+        let mut roads = rf_roads::Source::new(
+            &source.path,
+            &dir,
+            graphs.iter().filter(|g| g.build).count(),
+        )?;
         for Graph {
             profile,
             identity,
@@ -557,9 +563,7 @@ impl Workers<'_, '_> {
             if build {
                 self.progress("roads", &format!("{k}/{profile}"))?;
                 let manifest = match budget.with_room(&dir, self.reserve, source.size, || {
-                    stage(&dest, |tmp| {
-                        rf_roads::build(&source.path, tmp, &profile, &config)
-                    })
+                    stage(&dest, |tmp| roads.build(tmp, &profile, &config))
                 }) {
                     Err(e) if e.is::<rf_roads::NoNetwork>() => {
                         let mut job = self.lock();
@@ -749,6 +753,7 @@ impl Workers<'_, '_> {
         ]));
         let published = self.store.is_some() && entry["uploadedFingerprint"] == identity;
         let complete = dest.join("manifest.min.json").is_file()
+            && dest.join("manifest.json").is_file()
             && dest.join("_build/identity.json").is_file()
             && read(&dest.join("_build/identity.json"))? == identity
             && (published
@@ -757,12 +762,60 @@ impl Workers<'_, '_> {
             && ["terms.jsonl.gz", "suggest.jsonl.gz", "types.json"]
                 .iter()
                 .all(|name| dest.join("_build").join(name).is_file());
-        if !complete || entry["builtFingerprint"] != identity {
+        // A checkpoint proves what was uploaded at the time, not what still
+        // exists. Check remote bases before carrying any packs into a delta.
+        let reused = complete && entry["builtFingerprint"] == identity;
+        let mut missing = false;
+        if let Some(store) = &self.store {
+            let remote_base = entry["cleaned"] == true
+                && entry["builtFingerprint"].is_string()
+                && entry["uploadedFingerprint"] == entry["builtFingerprint"];
+            if (reused && (published || entry["stagedFingerprint"] == identity))
+                || (remote_base && dest.join("manifest.json").is_file())
+            {
+                missing = !verify::shard(store, &dest, &prefix, &entry["builtFingerprint"])?;
+                if missing {
+                    eprintln!(
+                        "[{}] restoring missing {k} dependencies from saved corpus",
+                        now()
+                    );
+                }
+            }
+            if reused
+                && !missing
+                && !published
+                && !self.args.finalize_only
+                && region["overrides"]["geoCapsules"] != true
+                && read(&dest.join("manifest.min.json"))?["docs"]["pointers"].is_object()
+            {
+                let corpus = self.lock().corpus(k);
+                let extra = entry["docs"].as_u64().unwrap_or(0).saturating_mul(400);
+                self.progress("grouping", k)?;
+                self.budget
+                    .with_room(&self.args.work, self.reserve, extra, || {
+                        stage(&dest, |tmp| {
+                            let m = rf_search::regroup(&dest, &corpus, tmp)?;
+                            if entry["stagedFingerprint"] == identity {
+                                // Retain the original checkpoint until the new page packs
+                                // and all inherited remote dependencies pass readback.
+                                store.upload_tree(tmp, &prefix, Tree::SearchPacks)?;
+                                ensure!(
+                                    verify::shard(store, tmp, &prefix, &entry["builtFingerprint"])?,
+                                    "incomplete converted shard"
+                                );
+                            }
+                            Ok(m)
+                        })
+                    })?;
+            }
+        }
+        if !reused || missing {
             ensure!(
                 !self.args.finalize_only,
                 "stale shard during finalization: {k}"
             );
             let mut config = region.clone();
+            config["docPageSize"] = json!(8);
             config["additionalSources"] = entry["additionalSources"].clone();
             config["scoringStats"] = json!(stats);
             config["meta"] = json!({"generator":"osm-rangefind-index-rust","generated_by":self.lock().config["publisher"],"region":k,"data_version":entry["pbfLastModified"]});
@@ -788,7 +841,8 @@ impl Workers<'_, '_> {
             };
             config["remoteBase"] = json!(remote);
             let schema = digest(&json!(["rf-native-search-v1", region, stats_key]));
-            let update = entry["schema"] == schema
+            let update = !missing
+                && entry["schema"] == schema
                 && entry["pending"] == true
                 && entry["builtFingerprint"].is_string()
                 && (entry["cleaned"] != true || remote)
@@ -820,7 +874,12 @@ impl Workers<'_, '_> {
             let entry = &mut job.db["regions"][k];
             entry["builtFingerprint"] = json!(identity);
             entry["schema"] = json!(schema);
-            entry["cleaned"] = json!(remote && update && !dest.join("docs/packs").is_dir());
+            entry["cleaned"] = json!(
+                remote
+                    && update
+                    && !dest.join("docs/packs").is_dir()
+                    && !dest.join("docs/page-packs").is_dir()
+            );
             entry["uploadedFingerprint"] = Value::Null;
             entry["stagedFingerprint"] = Value::Null;
             job.checkpoint()?;
@@ -828,16 +887,28 @@ impl Workers<'_, '_> {
         if let Some(store) = &self.store {
             let row = self.lock().db["regions"][k].clone();
             let staged = row["stagedFingerprint"] == identity;
-            if row["uploadedFingerprint"] != identity && !(early && staged) {
+            if row["uploadedFingerprint"] == identity {
+                // The immutable graph was checked above. Repair missing
+                // canonical metadata from retained files without a rebuild.
+                for name in ["manifest.json", "manifest.min.json"] {
+                    let key = format!("{prefix}/{name}");
+                    let prior = store.previous(&key)?;
+                    if prior.bytes.is_none() {
+                        store.commit(&key, fs::read(dest.join(name))?, prior)?;
+                    }
+                }
+            } else if !(early && staged) {
                 self.progress(if early { "staging" } else { "uploading" }, k)?;
-                let mode = if early {
-                    Tree::SearchPacks
-                } else if staged {
-                    Tree::SearchMetadata
-                } else {
-                    Tree::All
-                };
-                store.upload_tree(&dest, &prefix, mode)?;
+                if !staged {
+                    store.upload_tree(&dest, &prefix, Tree::SearchPacks)?;
+                    ensure!(
+                        verify::shard(store, &dest, &prefix, &row["builtFingerprint"])?,
+                        "missing remote dependencies for {k}"
+                    );
+                }
+                if !early {
+                    store.upload_tree(&dest, &prefix, Tree::SearchMetadata)?;
+                }
                 let mut job = self.lock();
                 let row = &mut job.db["regions"][k];
                 if early {
@@ -988,7 +1059,7 @@ impl Job<'_> {
             .iter()
             .map(|r| id(r).to_string())
             .collect::<Vec<_>>();
-        let prior = if let Some(store) = &self.store {
+        let mut prior = if let Some(store) = &self.store {
             let pair = (
                 store.previous("manifest.json")?,
                 store.previous("manifest.min.json")?,
@@ -1107,7 +1178,7 @@ impl Job<'_> {
                 self.progress("acquiring", first.id())?;
             }
             let group = Workers::new(self);
-            group.stream_search(baseline, ready, |search, gate| {
+            group.stream_search(baseline, &mut prior, ready, |search, gate| {
                 parallel::schedule(
                     group.args.region_workers,
                     || group.headroom(),
@@ -1229,27 +1300,20 @@ impl Job<'_> {
         let discovery_path = ".well-known/rangefind.json";
         save(&self.root.join(discovery_path), &discovery)?;
         if let (Some(store), Some(pair)) = (&self.store, prior) {
-            let remote = pair
-                .1
-                .bytes
-                .as_ref()
-                .map(|b| serde_json::from_slice::<Value>(b))
-                .transpose()?
-                .unwrap_or(Value::Null);
             let inventory = read(&self.work.join("routing.json"))?;
             let files: Vec<String> = serde_json::from_value(inventory["files"].clone())?;
             for (field, prefix) in [
                 ("text_routing", "text-routing"),
                 ("suggest_routing", "authority"),
             ] {
-                if !root[field].is_null() && root[field] != remote[field] {
+                if !root[field].is_null() {
                     let keys = files
                         .iter()
                         .filter(|s| s.starts_with(&format!("{prefix}/")))
                         .cloned()
                         .collect::<Vec<_>>();
                     ensure!(!keys.is_empty(), "missing {prefix} objects");
-                    store.upload_files(&self.root, &keys)?;
+                    store.upload_files(&self.root, prefix, &keys)?;
                 }
             }
             store.send(discovery_path, serde_json::to_vec(&discovery)?)?;

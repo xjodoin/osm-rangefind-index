@@ -106,7 +106,7 @@ struct Options {
     force_stats: bool,
     #[arg(long)]
     status: bool,
-    /// Verify both live root objects and configured shard coverage without writing.
+    /// Check root coverage. With --regions also probe staged shards read-only.
     #[arg(long)]
     check_store: bool,
     #[command(subcommand)]
@@ -285,7 +285,7 @@ fn main() -> Result<()> {
             .iter()
             .map(|r| r["id"].as_str().map(str::to_owned).context("missing id"))
             .collect::<Result<Vec<_>>>()?;
-        let store = store::Store::connect()?;
+        let store = std::sync::Arc::new(store::Store::connect()?);
         for key in ["manifest.json", "manifest.min.json"] {
             let before = store.previous(key)?;
             store.verify_coverage(&before, &ids)?;
@@ -297,6 +297,26 @@ fn main() -> Result<()> {
                 m["shards"].as_array().unwrap().len(),
                 m["total"]
             );
+        }
+        if !args.regions.is_empty() {
+            let db = read(&args.work.join("native-v1/state.json"))?;
+            for k in &args.regions {
+                ensure!(valid_id(k) && ids.contains(k), "unknown region");
+                let row = &db["regions"][k];
+                let identity = &row["builtFingerprint"];
+                ensure!(
+                    identity.is_string()
+                        && (row["stagedFingerprint"] == *identity
+                            || row["uploadedFingerprint"] == *identity),
+                    "no staged index for {k}"
+                );
+                let prefix = format!("shards/{k}");
+                let dir = args.work.join("public/rangefind").join(&prefix);
+                ensure!(
+                    pipeline::verify::inspect(&store, &dir, &prefix, identity, false)?,
+                    "missing dependencies for {k}"
+                );
+            }
         }
         return Ok(());
     }

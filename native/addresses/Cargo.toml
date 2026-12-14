@@ -9,7 +9,7 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 csv = "1"
 flate2 = { version = "1", features = ["zlib-rs"] }
-rangefind = { git = "https://github.com/xjodoin/rangefind", tag = "v0.6.2", default-features = false, features = ["authority"] }
+rangefind = { git = "https://github.com/xjodoin/rangefind", rev="003ad877908a51f1ad509fe73826f8b2b1b52cf6", default-features = false, features = ["authority"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 ryu-js = "1"

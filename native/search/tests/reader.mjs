@@ -27,6 +27,7 @@ async function checkGc(dir) {
 }
 for (const dir of process.argv.slice(2)) await checkGc(dir);
 
+const grouped = process.env.RF_DOC_PAGE_SIZE === "8";
 const work = mkdtempSync(join(tmpdir(), "rf-native-reader-"));
 try {
   const input = join(work, "places.gz");
@@ -50,14 +51,19 @@ try {
   for (let i = 0; i < 40; i++) docs[i].details = { brand: "Brand " + i };
   docs[4096].details = { brand: ["Brand 39", "Brand 0"] };
   writeFileSync(input, gzipSync(docs.map(row => JSON.stringify(row)).join("\n")));
-  execFileSync("cargo", ["run", "--release", "--example", "build", "--", input, source, join(work, "stats"), "32", "true"],
+  execFileSync("cargo", ["run", "--release", "--example", "build", "--", input, source, join(work, "stats"), "32", String(!grouped)],
     { cwd: new URL("../", import.meta.url), stdio: "inherit" });
   await checkGc(source);
   const manifest = JSON.parse(readFileSync(join(source, "manifest.min.json")));
   assert.equal(manifest.meta.region, "example");
   assert.equal(manifest.geo.fields.location.levels, 2);
   assert.equal(manifest.features.geoCategoryCells, true);
-  assert.equal(manifest.features.geoCapsules, true);
+  assert.equal(manifest.features.geoCapsules, !grouped);
+  if (grouped) {
+    assert.equal(manifest.docs.pages.page_size, 8);
+    assert.equal(manifest.docs.pages.pointers.count, Math.ceil(docs.length / 8));
+    assert.equal(manifest.docs.pointers, undefined);
+  }
   const client = await createNodeSearch({ source });
   const branded = await client.search({ q: "demo", filters: { facets: { brand: ["Brand 39"] } }, size: 10 });
   assert.deepEqual(branded.results.map(row => row.index).sort((a, b) => a - b), [39, 4096]);

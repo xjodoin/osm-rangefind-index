@@ -18,6 +18,9 @@ fn main() -> Result<()> {
     if let Some(capsules) = args.next() {
         config["overrides"]["geoCapsules"] = json!(capsules.to_string_lossy().parse::<bool>()?);
     }
+    if let Some(size) = args.next().or_else(|| env::var_os("RF_DOC_PAGE_SIZE")) {
+        config["docPageSize"] = json!(size.to_string_lossy().parse::<usize>()?);
+    }
     let manifest = rf_search::build(&input, &output, &config)?;
     println!(
         "{} documents, {} terms, {} postings",

@@ -8,11 +8,11 @@ use std::{
     collections::BinaryHeap,
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 #[derive(Eq, PartialEq)]
-struct Row {
+pub(crate) struct Row {
     key: String,
     doc: u32,
     score: u32,
@@ -35,43 +35,41 @@ impl PartialOrd for Row {
         Some(self.cmp(o))
     }
 }
-struct Writer(FrameEncoder<BufWriter<File>>);
-impl Writer {
-    fn new(path: &Path) -> Result<Self> {
-        Ok(Self(FrameEncoder::new(BufWriter::new(File::create(path)?))))
-    }
-    fn row(&mut self, row: &Row) -> Result<()> {
-        self.0
-            .write_all(&u32::try_from(row.key.len())?.to_le_bytes())?;
-        self.0.write_all(row.key.as_bytes())?;
-        self.0.write_all(&row.doc.to_le_bytes())?;
-        self.0.write_all(&row.score.to_le_bytes())?;
-        Ok(())
-    }
-    fn finish(mut self) -> Result<()> {
-        self.0.write_all(&0u32.to_le_bytes())?;
-        self.0.finish()?.flush()?;
-        Ok(())
+/// A sorted run has a self-delimiting record format and an explicit end
+/// marker. Missing markers signal truncation, even on a record boundary.
+pub(crate) trait Record: Ord + Sized {
+    const END: &'static [u8];
+    fn write(&self, out: &mut impl Write) -> Result<()>;
+    fn read(input: &mut impl Read) -> Result<Option<Self>>;
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
     }
 }
-struct Reader {
-    path: PathBuf,
-    input: FrameDecoder<BufReader<File>>,
-}
-impl Reader {
-    fn read(&mut self) -> Result<Option<Row>> {
+impl Record for Row {
+    const END: &'static [u8] = &[0; 4];
+    fn bytes(&self) -> usize {
+        self.key.capacity() + 48
+    }
+    fn write(&self, out: &mut impl Write) -> Result<()> {
+        out.write_all(&u32::try_from(self.key.len())?.to_le_bytes())?;
+        out.write_all(self.key.as_bytes())?;
+        out.write_all(&self.doc.to_le_bytes())?;
+        out.write_all(&self.score.to_le_bytes())?;
+        Ok(())
+    }
+    fn read(input: &mut impl Read) -> Result<Option<Self>> {
         let mut buf = [0; 4];
-        self.input.read_exact(&mut buf)?;
+        input.read_exact(&mut buf)?;
         let n = u32::from_le_bytes(buf) as usize;
         if n == 0 {
             return Ok(None);
         }
         ensure!(n <= 64 * 1024 * 1024, "oversize sort key");
         let mut key = vec![0u8; n];
-        self.input.read_exact(&mut key)?;
-        self.input.read_exact(&mut buf)?;
+        input.read_exact(&mut key)?;
+        input.read_exact(&mut buf)?;
         let doc = u32::from_le_bytes(buf);
-        self.input.read_exact(&mut buf)?;
+        input.read_exact(&mut buf)?;
         Ok(Some(Row {
             key: String::from_utf8(key)?,
             doc,
@@ -79,7 +77,11 @@ impl Reader {
         }))
     }
 }
-fn merge(paths: Vec<PathBuf>, mut emit: impl FnMut(Row) -> Result<()>) -> Result<()> {
+struct Reader {
+    path: PathBuf,
+    input: FrameDecoder<BufReader<File>>,
+}
+fn merge<T: Record>(paths: Vec<PathBuf>, mut emit: impl FnMut(T) -> Result<()>) -> Result<()> {
     let mut heap = BinaryHeap::new();
     let mut readers = Vec::new();
     for (i, path) in paths.into_iter().enumerate() {
@@ -87,7 +89,7 @@ fn merge(paths: Vec<PathBuf>, mut emit: impl FnMut(Row) -> Result<()>) -> Result
             input: FrameDecoder::new(BufReader::new(File::open(&path)?)),
             path,
         };
-        if let Some(row) = r.read()? {
+        if let Some(row) = T::read(&mut r.input)? {
             heap.push(Reverse((row, i)));
         }
         readers.push(Some(r));
@@ -95,7 +97,7 @@ fn merge(paths: Vec<PathBuf>, mut emit: impl FnMut(Row) -> Result<()>) -> Result
     while let Some(mut head) = heap.peek_mut() {
         let Reverse((row, i)) = &mut *head;
         let i = *i;
-        if let Some(next) = readers[i].as_mut().unwrap().read()? {
+        if let Some(next) = T::read(&mut readers[i].as_mut().unwrap().input)? {
             emit(std::mem::replace(row, next))?;
         } else {
             let Reverse((last, _)) = std::collections::binary_heap::PeekMut::pop(head);
@@ -108,13 +110,24 @@ fn merge(paths: Vec<PathBuf>, mut emit: impl FnMut(Row) -> Result<()>) -> Result
     Ok(())
 }
 
-pub struct Runs {
+pub(crate) type Runs = External<Row>;
+impl Runs {
+    pub fn push(&mut self, key: String, doc: u32, score: u32) -> Result<()> {
+        ensure!(!key.is_empty(), "empty posting key");
+        self.insert(Row { key, doc, score })
+    }
+    pub fn drain(self, mut emit: impl FnMut(String, u32, u32) -> Result<()>) -> Result<()> {
+        self.consume(|row| emit(row.key, row.doc, row.score))
+    }
+}
+
+pub(crate) struct External<T> {
     dir: PathBuf,
-    mem: Vec<Row>,
+    mem: Vec<T>,
     bytes: usize,
     paths: Vec<PathBuf>,
 }
-impl Runs {
+impl<T: Record> External<T> {
     pub fn new(dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&dir)?;
         Ok(Self {
@@ -124,38 +137,38 @@ impl Runs {
             paths: Vec::new(),
         })
     }
-    pub fn push(&mut self, key: String, doc: u32, score: u32) -> Result<()> {
-        ensure!(!key.is_empty(), "empty posting key");
-        self.bytes += key.capacity() + 48;
-        self.mem.push(Row { key, doc, score });
+    pub fn insert(&mut self, row: T) -> Result<()> {
+        self.bytes += row.bytes();
+        self.mem.push(row);
         if self.bytes >= 64 * 1024 * 1024 {
             self.flush()?;
         }
         Ok(())
     }
-    fn flush(&mut self) -> Result<()> {
+    pub(crate) fn flush(&mut self) -> Result<()> {
         if self.mem.is_empty() {
             return Ok(());
         }
         self.mem.sort_unstable();
         let path = self.dir.join(format!("{}.lz4", self.paths.len()));
-        let mut writer = Writer::new(&path)?;
+        let mut writer = FrameEncoder::new(BufWriter::new(File::create(&path)?));
         for row in &self.mem {
-            writer.row(row)?;
+            row.write(&mut writer)?;
         }
-        writer.finish()?;
+        writer.write_all(T::END)?;
+        writer.finish()?.flush()?;
         self.paths.push(path);
         self.mem.clear();
         self.bytes = 0;
         Ok(())
     }
-    pub fn drain(mut self, mut emit: impl FnMut(String, u32, u32) -> Result<()>) -> Result<()> {
+    pub fn consume(mut self, mut emit: impl FnMut(T) -> Result<()>) -> Result<()> {
         // A single run already fits in the sort budget. Consume it directly
         // instead of writing and re-reading an LZ4 frame per reducer.
         if self.paths.is_empty() {
             self.mem.sort_unstable();
             for row in self.mem {
-                emit(row.key, row.doc, row.score)?;
+                emit(row)?;
             }
             fs::remove_dir(&self.dir)?;
             return Ok(());
@@ -168,15 +181,16 @@ impl Runs {
             let mut next = vec![];
             for (i, group) in paths.chunks(64).enumerate() {
                 let path = self.dir.join(format!("merged_{level}_{i}.lz4"));
-                let mut writer = Writer::new(&path)?;
-                merge(group.to_vec(), |row| writer.row(&row))?;
-                writer.finish()?;
+                let mut writer = FrameEncoder::new(BufWriter::new(File::create(&path)?));
+                merge::<T>(group.to_vec(), |row| row.write(&mut writer))?;
+                writer.write_all(T::END)?;
+                writer.finish()?.flush()?;
                 next.push(path);
             }
             paths = next;
             level += 1;
         }
-        merge(paths, |row| emit(row.key, row.doc, row.score))?;
+        merge(paths, emit)?;
         fs::remove_dir(&self.dir)?;
         Ok(())
     }

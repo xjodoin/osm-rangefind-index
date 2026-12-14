@@ -197,3 +197,150 @@ fn generations_wrap_replace_and_compact() -> Result<()> {
     assert!(!path("remote/docs/packs").exists());
     Ok(())
 }
+
+#[test]
+fn grouped_pages_are_deterministic_and_pack_only_once() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = |name: &str| tmp.path().join(name);
+    let mut input = Vec::new();
+    for i in 0..2059 {
+        let doc = json!({"id":format!("n{i}"),"name":"Café","search_name":"Café",
+            "lat":45.5,"lon":-73.5,"geo_lat":45.5,"geo_lon":-73.5,
+            "details":{"first":i==0},"bbox":[45.2,-74.1,45.9,-72.9],
+            "category":"amenity","type":"cafe","population":i});
+        writeln!(input, "{doc}")?;
+    }
+    fs::write(path("input"), &input)?;
+    let config = json!({"docPageSize":8,"docPageWorkers":3});
+    let base = rf_search::build(&path("input"), &path("out"), &config)?;
+    let one = rf_search::build(
+        &path("input"),
+        &path("single"),
+        &json!({"docPageSize":8,"docPageWorkers":1}),
+    )?;
+    assert_eq!(base["docs"], one["docs"]);
+    assert_eq!(base["features"]["docPages"], true);
+    assert_eq!(base["features"]["denseDocPointers"], false);
+    assert!(base["docs"].get("pointers").is_none());
+    assert!(!path("out/docs/packs").exists());
+    assert!(!path("out/docs/pointers").exists());
+    let pages = &base["docs"]["pages"];
+    assert_eq!(pages["encoding"], "rfdocpagecols-v1");
+    assert_eq!(pages["page_size"], 8);
+    let ptr = &pages["pointers"];
+    assert_eq!(ptr["count"], 258);
+    let full = read(path("out/manifest.json"))?;
+    assert_eq!(
+        full["object_store"]["pack_table"]["docPages"],
+        ptr["pack_table"]
+    );
+    assert_eq!(full["object_store"]["pack_table"]["docs"], json!([]));
+    let bytes = fs::read(path("out").join(ptr["file"].as_str().unwrap()))?;
+    assert_eq!(hex::encode(Sha256::digest(&bytes)), ptr["content_hash"]);
+    assert_eq!(&bytes[..4], b"RFPG");
+    let stride = ptr["recordBytes"].as_u64().unwrap() as usize;
+    let offset = ptr["dataOffset"].as_u64().unwrap() as usize;
+    assert_eq!(bytes.len(), offset + stride * 258);
+    let data = fs::read(path("out/docs/page-packs").join(ptr["pack_table"][0].as_str().unwrap()))?;
+    let mut end = 0;
+    for (i, record) in bytes[offset..].chunks_exact(stride).enumerate() {
+        let mut pos = 0;
+        let mut decode = |name: &str| {
+            let n = ptr["widths"][name].as_u64().unwrap() as usize;
+            let mut b = [0; 4];
+            b[..n].copy_from_slice(&record[pos..pos + n]);
+            pos += n;
+            u32::from_le_bytes(b) as usize
+        };
+        assert_eq!(decode("pack"), 0);
+        let start = decode("offset");
+        assert_eq!(start, end);
+        end = start + decode("length");
+        let raw = decode("logicalLength");
+        let member = &data[start..end];
+        assert_eq!(Sha256::digest(member)[..], record[pos..]);
+        let mut page = Vec::new();
+        GzDecoder::new(member).read_to_end(&mut page)?;
+        assert_eq!(page.len(), raw);
+        assert_eq!(&page[..5], b"RFPC\x01");
+        assert_eq!(page[5], if i == 257 { 3 } else { 8 });
+        assert_eq!(page[6] as usize, pages["fields"].as_array().unwrap().len());
+        // Field zero is the id column. Check the entire page order, including
+        // the final incomplete group, after parallel compression.
+        let mut pos = 7;
+        for index in 8 * i..8 * i + page[5] as usize {
+            assert_eq!(page[pos], 4);
+            let n = page[pos + 1] as usize;
+            assert_eq!(&page[pos + 2..pos + 2 + n], format!("n{index}").as_bytes());
+            pos += n + 2;
+        }
+    }
+    assert_eq!(end, data.len());
+    let extra = json!({"id":"n2059","name":"New","search_name":"New","type":"shop"});
+    writeln!(input, "{extra}")?;
+    fs::write(path("fresh"), &input)?;
+    let gen = rf_search::update(
+        &path("out"),
+        &path("input"),
+        &path("fresh"),
+        &path("updated"),
+        &config,
+    )?;
+    assert_eq!(gen["total"], 2060);
+    assert_eq!(gen["features"]["docPages"], true);
+    let new = read(path("updated/gen-0001/manifest.min.json"))?;
+    assert_eq!(new["docs"]["pages"]["pointers"]["count"], 1);
+    assert_eq!(new["docs"]["pages"]["page_size"], 8);
+    assert!(!path("updated/gen-0001/docs/packs").exists());
+    // A partially pruned local base must be compacted unless the caller
+    // explicitly establishes that its immutable objects already exist remotely.
+    fs::remove_file(path("out/docs/page-packs").join(ptr["pack_table"][0].as_str().unwrap()))?;
+    let local = rf_search::update(
+        &path("out"),
+        &path("input"),
+        &path("fresh"),
+        &path("local"),
+        &config,
+    )?;
+    assert!(local["generations"].is_null());
+    let mut remote = config;
+    remote["remoteBase"] = json!(true);
+    let reused = rf_search::update(
+        &path("out"),
+        &path("input"),
+        &path("fresh"),
+        &path("remote"),
+        &remote,
+    )?;
+    assert_eq!(reused["generations"], gen["generations"]);
+    Ok(())
+}
+
+#[test]
+fn spatial_capsules_use_individual_members_and_layout_changes_compact() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = |name: &str| tmp.path().join(name);
+    let data = fixture()
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(path("input"), data)?;
+    let grouped = json!({"docPageSize":8});
+    let capsules = json!({"docPageSize":8,"overrides":{"geoCapsules":true}});
+    let result = rf_search::build(&path("input"), &path("base"), &capsules)?;
+    assert_eq!(result["features"]["geoCapsules"], true);
+    assert!(result["docs"]["pages"].is_null());
+    assert!(path("base/docs/packs").is_dir());
+    let next = rf_search::update(
+        &path("base"),
+        &path("input"),
+        &path("input"),
+        &path("next"),
+        &grouped,
+    )?;
+    assert!(next["generations"].is_null());
+    assert_eq!(next["features"]["docPages"], true);
+    assert!(!path("next/docs/packs").exists());
+    Ok(())
+}

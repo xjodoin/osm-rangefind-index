@@ -236,10 +236,25 @@ scoring baseline. The worker uploads content-addressed search packs to
 their final R2 keys, checkpoints `stagedFingerprint` and prunes local packs.
 The status file reports `index.stagedShards` separately from activated
 uploads. Garbage collection protects staged shard prefixes across pauses.
-Existing live manifests and ID maps stay unchanged until all input counts
-pass the scoring drift check. If scoring changes, affected shards rebuild
-with the new statistics. Otherwise only the remaining metadata is uploaded.
-Routing and root publication wait for all shards and retain configured order.
+On a compatible root without global text or suggestion routing, the
+worker publishes each verified single-generation region independently.
+It writes a versioned manifest pair and conditionally updates the two root
+objects before refreshing direct regional URLs. The final scoring check
+still runs. A change of baseline rebuilds affected shards. Cross-region
+routing tables wait for all shards and retain the configured order.
+
+The production search pipeline stores documents once, in groups of eight.
+Upgrade JS, Rust and WASM clients to Rangefind commit `003ad87` or a
+compatible release before using these shards. Version 0.6.2 may miss results.
+The builder converts dense checkpoints by replaying only display fields
+from the saved corpus and verifying its ordered SHA-256. It reuses postings,
+facets, roads and scoring. Regions with spatial capsules keep dense records.
+
+Before publishing, the worker checks pack inventories, decodes directory
+roots and queries the staged objects using the Rangefind reader. It repairs
+missing objects from retained files or rebuilds an affected search shard
+from the saved corpus. Store errors stop publication. To check staged shards
+without writing, run `osm-indexer --check-store --regions andorra,albania`.
 First builds, forced scoring, subsets and runs without R2 use the normal
 full-corpus scoring pass. Changing worker counts or deadlines
 preserves the active session.

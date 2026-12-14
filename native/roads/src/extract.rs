@@ -1,11 +1,8 @@
+use crate::source::{Kind, Reader};
 use crate::{profile::*, turns};
 use anyhow::{ensure, Result};
-use osmpbf::{BlobReader, BlobType, PrimitiveBlock, RelMemberType};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::Path,
-};
+use std::collections::{BTreeMap, HashMap};
 pub(crate) type Point = [i32; 2];
 pub(crate) const NONE: u32 = u32::MAX;
 
@@ -213,61 +210,7 @@ fn add_portals(graph: &mut Graph, ids: &[i64], nodes: &[Node], config: &Value) -
     Ok(())
 }
 
-// Decompress small batches on independent threads. Iterate the decoded
-// blocks in source order so turn tie-breaking and dictionary ids do not
-// change with thread scheduling. Pass two skips all way-only blocks.
-fn scan(
-    path: &Path,
-    pool: &rayon::ThreadPool,
-    keep: impl Fn(usize) -> bool,
-    mut visit: impl FnMut(usize, PrimitiveBlock) -> Result<()>,
-) -> Result<()> {
-    use rayon::prelude::*;
-    let mut reader = BlobReader::from_path(path)?.enumerate();
-    let (_, header) = reader
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Missing PBF header"))?;
-    let header = header?;
-    ensure!(
-        matches!(header.get_type(), BlobType::OsmHeader),
-        "Invalid PBF header"
-    );
-    header.to_headerblock()?;
-    let mut data_seen = false;
-    loop {
-        let mut batch = Vec::new();
-        for (i, b) in reader.by_ref() {
-            let b = b?;
-            if !matches!(b.get_type(), BlobType::OsmData) {
-                continue;
-            }
-            data_seen = true;
-            if keep(i) {
-                batch.push((i, b));
-                if batch.len() == pool.current_num_threads() * 2 {
-                    break;
-                }
-            }
-        }
-        if batch.is_empty() {
-            break;
-        }
-        let blocks: Vec<_> = pool.install(|| {
-            batch
-                .par_iter()
-                .map(|(i, b)| (*i, b.to_primitiveblock()))
-                .collect()
-        });
-        drop(batch);
-        for (i, block) in blocks {
-            visit(i, block?)?
-        }
-    }
-    ensure!(data_seen, "No PBF data blocks");
-    Ok(())
-}
-
-pub(crate) fn extract(pbf: &Path, mode: &str, config: &Value) -> Result<Graph> {
+pub(crate) fn extract(reader: &mut Reader, mode: &str, config: &Value) -> Result<Graph> {
     let mut g = Graph::default();
     let mut refs = Vec::new();
     let mut junctions = Vec::new();
@@ -275,102 +218,52 @@ pub(crate) fn extract(pbf: &Path, mode: &str, config: &Value) -> Result<Graph> {
     let mut rules = Vec::new();
     let mut routes: HashMap<i64, Vec<(String, String)>> = HashMap::new();
     // First pass retains compact way attributes, node ids and relations.
-    let metadata = pbf.metadata()?;
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(4);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .build()?;
-    let mut node_blocks = Vec::new();
-    scan(
-        pbf,
-        &pool,
-        |_| true,
-        |i, block| {
-            if block
-                .groups()
-                .any(|group| group.nodes().next().is_some() || group.dense_nodes().next().is_some())
-            {
-                node_blocks.push(i)
-            }
-            for group in block.groups() {
-                for way in group.ways() {
-                    if !way.tags().any(|(k, v)| {
-                        k == "highway"
-                            || (k == "route" && matches!(v, "ferry" | "shuttle" | "shuttle_train"))
-                    }) {
-                        continue;
-                    }
-                    let tags: Tags = way.tags().collect();
-                    let Some(road) = road(&tags, mode, &mut g.tables) else {
-                        continue;
-                    };
-                    let start = refs.len();
-                    refs.extend(way.refs());
-                    if refs.len() < start + 2 {
-                        refs.truncate(start);
-                        continue;
-                    }
-                    junctions.push(refs[start]);
-                    junctions.push(*refs.last().unwrap());
-                    ways.push(Way {
-                        id: way.id(),
-                        end: refs.len(),
-                    });
-                    g.roads.push(road);
+
+    reader.ways(|kind, id, links, t| {
+        match kind {
+            Kind::Way => {
+                let Some(road) = road(t, mode, &mut g.tables) else {
+                    return Ok(());
+                };
+                if links.len() < 2 {
+                    return Ok(());
                 }
-                for rel in group.relations() {
-                    let t: Tags = rel.tags().collect();
-                    let ty = get(&t, "type");
-                    if ty == "route"
-                        && matches!(get(&t, "route"), "road" | "hgv")
-                        && !get(&t, "ref").is_empty()
-                    {
-                        for m in rel
-                            .members()
-                            .filter(|m| m.member_type == RelMemberType::Way)
-                        {
-                            let entries = routes.entry(m.member_id).or_default();
-                            if entries.len() < 4 && entries.iter().all(|(r, _)| r != get(&t, "ref"))
-                            {
-                                entries.push((get(&t, "ref").into(), get(&t, "network").into()))
-                            }
-                        }
-                        continue;
+                refs.extend_from_slice(links);
+                junctions.push(links[0]);
+                junctions.push(links[links.len() - 1]);
+                ways.push(Way {
+                    id,
+                    end: refs.len(),
+                });
+                g.roads.push(road);
+            }
+            Kind::Route => {
+                for &member in links {
+                    let entries = routes.entry(member).or_default();
+                    if entries.len() < 4 && entries.iter().all(|(r, _)| r != get(t, "ref")) {
+                        entries.push((get(t, "ref").into(), get(t, "network").into()))
                     }
-                    if !(matches!(ty, "connectivity" | "destination_sign")
-                        || mode == "car" && ty == "restriction")
-                    {
-                        continue;
-                    }
-                    let mut rule = turns::Relation::default();
-                    for m in rel.members() {
-                        match (&m.member_type, m.role()?) {
-                            (RelMemberType::Way, "from") => rule.from = m.member_id,
-                            (RelMemberType::Way, "to") => rule.to = m.member_id,
-                            (RelMemberType::Node, "via") => rule.via = m.member_id,
-                            (RelMemberType::Node, "intersection") if ty == "destination_sign" => {
-                                rule.via = m.member_id
-                            }
-                            (RelMemberType::Way, "via") if ty == "restriction" => {
-                                rule.chain.push(m.member_id)
-                            }
-                            _ => (),
-                        }
-                    }
-                    if rule.from == 0 || rule.to == 0 || !rule.parse(&t, &mut g.tables) {
-                        continue;
-                    }
+                }
+            }
+            Kind::Turn => {
+                if mode != "car" && get(t, "type") == "restriction" {
+                    return Ok(());
+                }
+                let mut rule = turns::Relation::default();
+                rule.from = links[0];
+                rule.to = links[1];
+                rule.via = links[2];
+                rule.chain.extend_from_slice(&links[3..]);
+                if rule.from != 0 && rule.to != 0 && rule.parse(t, &mut g.tables) {
                     if rule.via != 0 {
                         junctions.push(rule.via)
                     }
                     rules.push(rule);
                 }
             }
-            Ok(())
-        },
-    )?;
+        }
+        Ok(())
+    })?;
     ensure!(ways.len() < u32::MAX as usize, "Road count overflow");
     for (i, way) in ways.iter().enumerate() {
         let Some(refs) = routes.get(&way.id) else {
@@ -404,56 +297,46 @@ pub(crate) fn extract(pbf: &Path, mode: &str, config: &Value) -> Result<Graph> {
     let mut exit_refs = HashMap::new();
     let mut current = 0;
     let mut previous = i64::MIN;
-    let mut visit = |id: i64, lat: i64, lon: i64, tags: &mut dyn Iterator<Item = (&str, &str)>| {
-        if id < previous {
-            current = ids.partition_point(|&v| v < id)
-        }
-        previous = id;
-        while current < ids.len() && ids[current] < id {
-            current += 1
-        }
-        if ids.get(current) != Some(&id) {
-            return;
-        }
-        let n = &mut nodes[current];
-        n.found = true;
-        n.point = [
-            (lat + 50).div_euclid(100) as i32,
-            (lon + 50).div_euclid(100) as i32,
-        ];
-        let t: Tags = tags.collect();
-        n.blocked = blocked(&t, mode);
-        (n.kind, n.penalty) = junction(&t, mode);
-        if get(&t, "highway") == "motorway_junction" && !get(&t, "ref").is_empty() {
-            exit_refs.insert(id, get(&t, "ref").to_owned());
-        }
-    };
-    scan(
-        pbf,
-        &pool,
-        |i| node_blocks.binary_search(&i).is_ok(),
-        |_, block| {
-            for group in block.groups() {
-                for n in group.dense_nodes() {
-                    visit(n.id(), n.nano_lat(), n.nano_lon(), &mut n.tags());
+
+    reader.nodes(
+        |id, point, t| {
+            if id < previous {
+                current = ids.partition_point(|&v| v < id);
+            }
+            previous = id;
+            while current < ids.len() && ids[current] < id {
+                current += 1;
+            }
+            if ids.get(current) != Some(&id) {
+                return Ok(());
+            }
+            let n = &mut nodes[current];
+            n.found = true;
+            n.point = point;
+            if let Some(t) = t {
+                n.blocked = blocked(t, mode);
+                (n.kind, n.penalty) = junction(t, mode);
+                if get(t, "highway") == "motorway_junction" && !get(t, "ref").is_empty() {
+                    exit_refs.insert(id, get(t, "ref").to_owned());
                 }
-                for n in group.nodes() {
-                    visit(n.id(), n.nano_lat(), n.nano_lon(), &mut n.tags());
-                }
+            } else {
+                n.blocked = false;
+                n.kind = [0; 2];
+                n.penalty = [0; 2];
             }
             Ok(())
         },
+        &ids,
     )?;
-    drop(pool);
-    let after = pbf.metadata()?;
-    ensure!(
-        metadata.len() == after.len() && metadata.modified()? == after.modified()?,
-        "Input PBF changed during extraction"
-    );
     let mut exits = HashMap::new();
     let mut node_ids = Vec::new();
+    // Both tables are sorted, so promote junctions with one merge pass.
+    let mut i = 0;
     for id in junctions {
-        if let Ok(i) = ids.binary_search(&id) {
+        while i < ids.len() && ids[i] < id {
+            i += 1;
+        }
+        if ids.get(i) == Some(&id) {
             if !nodes[i].found {
                 continue;
             }
@@ -470,6 +353,29 @@ pub(crate) fn extract(pbf: &Path, mode: &str, config: &Value) -> Result<Graph> {
     for d in 0..=1 {
         merge_penalties(&mut nodes, d)
     }
+    // Resolve arbitrary way order against the sorted id table. An
+    // adaptive high-bit directory bounds the auxiliary index to about 2 MiB
+    // and keeps each binary search within a short contiguous slice.
+    let first = ids.first().copied().unwrap_or_default();
+    let span = ids.last().copied().unwrap_or(first).wrapping_sub(first) as u64;
+    let bits = ids.len().max(1).ilog2().saturating_sub(4).min(18);
+    let shift = (64 - span.leading_zeros()).saturating_sub(bits).min(63);
+    let bucket = |id: i64| (id.wrapping_sub(first) as u64 >> shift) as usize;
+    let mut offsets = Vec::<usize>::with_capacity((span >> shift) as usize + 2);
+    offsets.push(0);
+    for (pos, &id) in ids.iter().enumerate() {
+        offsets.resize(bucket(id) + 1, pos);
+    }
+    offsets.push(ids.len());
+    let node = |id: i64| {
+        let b = bucket(id);
+        let start = offsets[b];
+        // refs is the original table from which ids was deduplicated.
+        let index = ids[start..offsets[b + 1]]
+            .binary_search(&id)
+            .expect("indexed way reference");
+        nodes[start + index]
+    };
     let mut start = 0;
     let mut segment = Vec::<Node>::new();
     for (i, way) in ways.iter().enumerate() {
@@ -480,7 +386,7 @@ pub(crate) fn extract(pbf: &Path, mode: &str, config: &Value) -> Result<Graph> {
             let mut prev = None;
             let mut length = 0.;
             for id in sequence {
-                let n = &nodes[ids.binary_search(id).unwrap()];
+                let n = node(*id);
                 if !n.found {
                     continue;
                 }
@@ -497,7 +403,7 @@ pub(crate) fn extract(pbf: &Path, mode: &str, config: &Value) -> Result<Graph> {
         let is_link = classes(mode)[road.class as usize].0.ends_with("_link");
         let empty = HashMap::new();
         for id in sequence {
-            let n = nodes[ids.binary_search(id).unwrap()];
+            let n = node(*id);
             if !n.found || n.blocked {
                 segment.clear();
                 continue;
@@ -519,7 +425,7 @@ pub(crate) fn extract(pbf: &Path, mode: &str, config: &Value) -> Result<Graph> {
             }
         }
     }
-    drop((nodes, ids, refs, exits));
+    drop((nodes, ids, refs, exits, offsets));
     let mut way_ids: Vec<_> = ways.into_iter().map(|w| w.id).collect();
     crate::centre::connect(&mut g, &mut way_ids)?;
     turns::apply(

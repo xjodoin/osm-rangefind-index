@@ -1,6 +1,7 @@
 //! Immutable packs go first. Only promote a manifest when its dependencies
 //! are durable. Compare-and-swap short public roots against the observed ETag.
 use anyhow::{ensure, Context, Result};
+use futures::TryStreamExt;
 use object_store::{
     aws::AmazonS3Builder, path::Path as Key, Attribute, Attributes, ObjectStore, PutMode,
     PutOptions, UpdateVersion,
@@ -151,13 +152,62 @@ impl Store {
     pub fn send(&self, path: &str, data: Vec<u8>) -> Result<()> {
         self.put(path, data, PutMode::Overwrite)
     }
-    pub fn upload_files(&self, dir: &Path, keys: &[String]) -> Result<()> {
-        self.pool.install(|| {
-            keys.par_iter().try_for_each(|key| {
-                self.key(key)?;
-                self.send(key, fs::read(dir.join(key))?)
-            })
+    // One paginated listing per prefix avoids a HEAD for every pack.
+    pub fn sizes(&self, prefix: &str) -> Result<std::collections::HashMap<String, u64>> {
+        let parent = self.key(prefix)?;
+        let stem = format!("{parent}/");
+        self.rt.block_on(async {
+            let mut items = self.backend.list(Some(&parent));
+            let mut sizes = std::collections::HashMap::new();
+            while let Some(item) = items.try_next().await? {
+                crate::running()?;
+                let key = item
+                    .location
+                    .as_ref()
+                    .strip_prefix(&stem)
+                    .context("prefix mismatch")?;
+                sizes.insert(key.to_owned(), item.size);
+            }
+            Ok(sizes)
         })
+    }
+    // Only immutable named objects may be skipped on a size match. A
+    // successful PUT plus a fresh listing is required for newly sent files.
+    fn sync_packs(&self, prefix: &str, files: &[(std::path::PathBuf, String)]) -> Result<()> {
+        let stem = format!("{prefix}/");
+        let sizes = self.sizes(prefix)?;
+        let mut pending = Vec::new();
+        for (file, key) in files {
+            let rel = key.strip_prefix(&stem).context("pack outside prefix")?;
+            let len = file.metadata()?.len();
+            let immutable = rel
+                .split('.')
+                .any(|part| part.len() == 24 && part.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !immutable || sizes.get(rel) != Some(&len) {
+                pending.push((file, key, rel, len));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.pool.install(|| {
+            pending
+                .par_iter()
+                .try_for_each(|(file, key, _, _)| self.send(key, fs::read(file)?))
+        })?;
+        let after = self.sizes(prefix)?;
+        for (_, key, rel, len) in pending {
+            ensure!(after.get(rel) == Some(&len), "incomplete upload of {key}");
+        }
+        Ok(())
+    }
+    pub fn upload_files(&self, dir: &Path, prefix: &str, keys: &[String]) -> Result<()> {
+        let mut files = vec![];
+        for key in keys {
+            self.key(key)?;
+            files.push((dir.join(key), key.clone()));
+        }
+        self.sync_packs(prefix, &files)
     }
     pub fn tree(&self, dir: &Path, prefix: &str) -> Result<()> {
         self.upload_tree(dir, prefix, Tree::All)
@@ -223,11 +273,15 @@ impl Store {
                 "missing shard manifests"
             );
         }
-        self.pool.install(|| {
-            files
-                .par_iter()
-                .try_for_each(|(p, k)| self.send(k, fs::read(p)?))
-        })?;
+        if mode == Tree::All && prefix.starts_with("routes/") {
+            self.sync_packs(prefix, &files)?;
+        } else {
+            self.pool.install(|| {
+                files
+                    .par_iter()
+                    .try_for_each(|(p, k)| self.send(k, fs::read(p)?))
+            })?;
+        }
         manifests.sort_by_key(|(n, _)| *n);
         for (_, (p, k)) in manifests {
             self.send(&k, fs::read(p)?)?;
@@ -286,6 +340,23 @@ mod tests {
             .is_err());
         assert_eq!(store.previous(key)?.bytes.unwrap(), b"old");
         assert!(store.previous("shards/q/mutable.bin")?.bytes.is_none());
+        Ok(())
+    }
+    #[test]
+    fn unchanged_routing_repairs_missing_and_truncated_packs() -> Result<()> {
+        let store = memory();
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("authority"))?;
+        let key = "authority/0000.0123456789abcdef01234567.bin.gz";
+        fs::write(dir.path().join(key), b"correct")?;
+        let sync = || store.upload_files(dir.path(), "authority", &[key.to_owned()]);
+        sync()?;
+        store.send(key, b"short".to_vec())?;
+        sync()?;
+        assert_eq!(store.previous(key)?.bytes.unwrap(), b"correct");
+        store.rt.block_on(store.backend.delete(&store.key(key)?))?;
+        sync()?;
+        assert_eq!(store.previous(key)?.bytes.unwrap(), b"correct");
         Ok(())
     }
     #[test]

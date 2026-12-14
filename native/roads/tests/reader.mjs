@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -48,12 +48,24 @@ const config = {
 };
 const tmp = mkdtempSync(join(tmpdir(), "rf-reader-"));
 try {
+  const shared = join(tmp, "shared");
+  execFileSync(exe, [pbf, shared, "all", JSON.stringify(config)]);
   for (const profile of ["car", "bike", "foot"]) {
     const dir = join(tmp, profile);
     const build = () => JSON.parse(execFileSync(exe, [pbf, dir, profile, JSON.stringify(config)]));
     const first = build();
     assert.deepEqual(build(), first, "graph build should be deterministic");
     const read = name => readFileSync(join(dir, name));
+    const cached = join(shared, profile);
+    const entries = path => readdirSync(path, { recursive: true, withFileTypes: true })
+      .filter(item => item.isFile())
+      .map(item => join(item.parentPath, item.name).slice(path.length + 1))
+      .sort();
+    const files = entries(dir);
+    assert.deepEqual(entries(cached), files);
+    for (const name of files) {
+      assert.deepEqual(readFileSync(join(cached, name)), read(name), "shared input changed " + name);
+    }
     const manifest = JSON.parse(read("manifest.json"));
     assert.deepEqual(first, manifest);
     assert.equal(manifest.shards, 2);

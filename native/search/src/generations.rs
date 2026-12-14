@@ -294,7 +294,13 @@ fn merge_types(old: &Path, delta: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn base_ready(dir: &Path, root: &Value, gens: &[Value], remote: bool) -> Result<bool> {
+fn base_ready(
+    dir: &Path,
+    root: &Value,
+    gens: &[Value],
+    remote: bool,
+    grouped: bool,
+) -> Result<bool> {
     if root["engine"] != "rangefind" || root["version"] != 1 || gens.is_empty() {
         return Ok(false);
     }
@@ -326,12 +332,12 @@ fn base_ready(dir: &Path, root: &Value, gens: &[Value], remote: bool) -> Result<
         {
             return Ok(false);
         }
-        if !remote {
-            // A pruned index may only be reused when the caller has verified
-            // all immutable objects still exist in the target object store.
-            if !child.join("docs/packs").is_dir() || !child.join("terms/packs").is_dir() {
-                return Ok(false);
-            }
+        // A pruned index may only be reused when the caller has verified
+        // all immutable objects still exist in the target object store.
+        if !crate::docs::reusable(&child, &min["docs"], grouped, remote)
+            || (!remote && !child.join("terms/packs").is_dir())
+        {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -370,7 +376,13 @@ pub fn update(
         .unwrap_or_else(|| vec![generation(&root, 0)]);
     let cap = config["maxGenerations"].as_u64().unwrap_or(6).max(1);
     if gens.len() as u64 >= cap
-        || !base_ready(previous, &root, &gens, config["remoteBase"] == true)?
+        || !base_ready(
+            previous,
+            &root,
+            &gens,
+            config["remoteBase"] == true,
+            crate::docs::grouped(config),
+        )?
     {
         return fallback();
     }
@@ -486,6 +498,7 @@ pub fn update(
         }
         for name in [
             "facetSummaryUint32",
+            "docPages",
             "geoCapsules",
             "geoCategoryCells",
             "geo",
@@ -513,4 +526,68 @@ pub fn update(
         serde_json::to_vec(&manifest)?,
     )?;
     Ok(manifest)
+}
+
+/// Migrate an unpromoted single-generation checkpoint. Link the untouched
+/// artifacts into a fresh sibling, and never write through a shared inode.
+/// Document ordinals are valid only for the identical, ordered input stream.
+pub fn regroup(previous: &Path, input: &Path, output: &Path) -> Result<Value> {
+    let mut m = read(&previous.join("manifest.min.json"))?;
+    let mut full = read(&previous.join("manifest.json"))?;
+    ensure!(
+        m["generations"].is_null()
+            && m["features"]["geoCapsules"] != true
+            && m["docs"]["pointers"].is_object()
+            && m["docs"] == full["docs"]
+            && m["built_at"] == full["built_at"]
+            && m["total"] == full["total"],
+        "not a single dense checkpoint"
+    );
+    ensure!(
+        fs::read_dir(output)?.next().is_none()
+            && !output.canonicalize()?.starts_with(previous.canonicalize()?),
+        "expected an empty sibling directory"
+    );
+    for item in fs::read_dir(previous)? {
+        let item = item?;
+        let name = item.file_name();
+        if name == "docs" || name == "manifest.json" || name == "manifest.min.json" {
+            continue;
+        }
+        ensure!(item.file_type()?.is_dir(), "unexpected checkpoint artifact");
+        copy_objects(&item.path(), &output.join(name), false)?;
+    }
+    ensure!(
+        !output.join("_build/pointers").try_exists()?,
+        "unfinished checkpoint"
+    );
+    let mut docs = crate::docs::Docs::new(output, &json!({"docPageSize":8}))?;
+    let mut corpus = Sha256::new();
+    let mut count = 0;
+    scan_bytes(input, |i, line| {
+        corpus.update(line);
+        corpus.update(b"\n");
+        let doc: Value = serde_json::from_slice(line)?;
+        docs.add(&crate::docs::payload(&doc, i)?, i)?;
+        count += 1;
+        Ok(())
+    })?;
+    ensure!(
+        m["total"] == count
+            && hex::encode(corpus.finalize())
+                == fs::read_to_string(previous.join("_build/corpus.sha256"))?,
+        "snapshot does not match the saved document order"
+    );
+    let pages = docs.finish(output, count)?;
+    for manifest in [&mut m, &mut full] {
+        manifest["docs"] = pages.clone();
+        manifest["features"]["docPages"] = json!(true);
+        manifest["features"]["denseDocPointers"] = json!(false);
+    }
+    full["object_store"]["pack_table"]["docs"] = json!([]);
+    full["object_store"]["pack_table"]["docPages"] =
+        pages["pages"]["pointers"]["pack_table"].clone();
+    fs::write(output.join("manifest.json"), serde_json::to_vec(&full)?)?;
+    fs::write(output.join("manifest.min.json"), serde_json::to_vec(&m)?)?;
+    Ok(m)
 }

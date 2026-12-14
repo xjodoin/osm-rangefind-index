@@ -8,7 +8,10 @@ fn main() -> Result<()> {
     let fresh = args.next().context("fresh corpus")?;
     let output = args.next().context("new shard directory")?;
     let stats = args.next().context("scoring stats")?;
-    let config = json!({"meta":{"region":"example"},"scoringStats":stats});
+    let mut config = json!({"meta":{"region":"example"},"scoringStats":stats});
+    if let Some(size) = env::var_os("RF_DOC_PAGE_SIZE") {
+        config["docPageSize"] = json!(size.to_string_lossy().parse::<usize>()?);
+    }
     let m = rf_search::update(&prior, &old, &fresh, &output, &config)?;
     println!(
         "{} documents, {} generations",
