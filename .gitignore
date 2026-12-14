@@ -6,3 +6,4 @@ logs/
 /native/target/
 /native/*/target/
 /native/*/Cargo.lock
+__pycache__/

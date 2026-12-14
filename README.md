@@ -354,3 +354,11 @@ are recorded in the file. Keep both attributions visible to users.
 Rows contain the ID, display name, shard, latitude, longitude, type,
 population and city. The Rangefind OSM place lookup uses the last two fields
 to rank localities and resolve qualified hospital names.
+
+### Canadian healthcare directory
+
+The [health refresh service](scripts/health/README.md) rebuilds seven typed
+Rangefind partitions weekly from the Canadian OSM exports, Overture Places,
+Québec M02, Ontario MOHSERLO, HealthLink BC and Statistics Canada ODHF.
+It validates each release before switching the private directory and supports
+an authenticated SSH pull into the TakeCare data mount.
