@@ -11,6 +11,13 @@ use std::{env, fs, path::Path, sync::Arc};
 use tokio::runtime::Runtime;
 use walkdir::WalkDir;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tree {
+    All,
+    SearchPacks,
+    SearchMetadata,
+}
+
 pub struct Store {
     pub(crate) backend: Arc<dyn ObjectStore>,
     pub(crate) prefix: Key,
@@ -153,6 +160,9 @@ impl Store {
         })
     }
     pub fn tree(&self, dir: &Path, prefix: &str) -> Result<()> {
+        self.upload_tree(dir, prefix, Tree::All)
+    }
+    pub fn upload_tree(&self, dir: &Path, prefix: &str, mode: Tree) -> Result<()> {
         let mut files = Vec::new();
         let mut manifests = Vec::new();
         for item in WalkDir::new(dir)
@@ -170,6 +180,22 @@ impl Store {
                 .to_str()
                 .context("invalid output name")?
                 .replace('\\', "/");
+            if mode != Tree::All {
+                // Only immutable packs may coexist with a still-live older
+                // manifest. The ID maps and generation manifests can change.
+                let name = relative.rsplit('/').next().unwrap();
+                let pack = name
+                    .strip_suffix(".bin.gz")
+                    .or_else(|| name.strip_suffix(".bin"))
+                    .and_then(|s| s.rsplit('.').next())
+                    .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                let metadata = (name.starts_with("manifest") && name.ends_with(".json"))
+                    || relative.ends_with("docs/id-map.jsonl.gz");
+                ensure!(pack || metadata, "unrecognized search artifact {relative}");
+                if pack != (mode == Tree::SearchPacks) {
+                    continue;
+                }
+            }
             let key = format!("{prefix}/{relative}");
             let f = (file.path().to_owned(), key);
             if relative.ends_with(".json") {
@@ -183,7 +209,20 @@ impl Store {
                 files.push(f);
             }
         }
-        ensure!(!files.is_empty(), "no content in {}", dir.display());
+        // An unchanged generational delta may reuse every remote pack.
+        ensure!(
+            mode == Tree::SearchPacks || !files.is_empty(),
+            "no content in {}",
+            dir.display()
+        );
+        if mode == Tree::SearchMetadata {
+            ensure!(
+                [1, 2]
+                    .iter()
+                    .all(|order| manifests.iter().any(|m| &m.0 == order)),
+                "missing shard manifests"
+            );
+        }
         self.pool.install(|| {
             files
                 .par_iter()
@@ -233,6 +272,21 @@ mod tests {
     use super::*;
     fn memory() -> Store {
         Store::new(Arc::new(object_store::memory::InMemory::new()), "index").unwrap()
+    }
+    #[test]
+    fn staging_rejects_unexpected_files_without_replacing_live_metadata() -> Result<()> {
+        let store = memory();
+        let dir = tempfile::tempdir()?;
+        let key = "shards/q/manifest.min.json";
+        store.send(key, b"old".to_vec())?;
+        fs::write(dir.path().join("manifest.min.json"), b"new")?;
+        fs::write(dir.path().join("mutable.bin"), b"unknown")?;
+        assert!(store
+            .upload_tree(dir.path(), "shards/q", Tree::SearchPacks)
+            .is_err());
+        assert_eq!(store.previous(key)?.bytes.unwrap(), b"old");
+        assert!(store.previous("shards/q/mutable.bin")?.bytes.is_none());
+        Ok(())
     }
     #[test]
     fn root_rollback_after_stale_etag() {

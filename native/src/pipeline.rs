@@ -1,9 +1,13 @@
 //! Durable stage transitions. Never advance a fingerprint before the output
 //! is closed and installed, or an upload identity before its manifest lands.
 mod downloads;
+mod early;
 mod parallel;
 mod resume;
-use crate::{store::Store, *};
+use crate::{
+    store::{Store, Tree},
+    *,
+};
 use downloads::{Budget, Graph, Ready, Task};
 use parallel::Workers;
 use reqwest::{
@@ -406,7 +410,7 @@ impl Job<'_> {
         }
         let published = self.db["publishedRoot"]["shards"].as_u64().unwrap_or(0);
         let status = json!({"schemaVersion":1,"generatedAt":now(),"run":self.db["run"],
-   "index":{"phase":phase,"totalRegions":total,"acquiredRegions":acquired,"builtShards":built,"uploadedShards":count("uploadedFingerprint"),"publishedShards":published,
+   "index":{"phase":phase,"totalRegions":total,"acquiredRegions":acquired,"builtShards":built,"uploadedShards":count("uploadedFingerprint"),"stagedShards":count("stagedFingerprint"),"publishedShards":published,
      "publishedDocuments":self.db["publishedRoot"]["documents"].as_u64().unwrap_or(0),
      "acquisitionPercent":acquired*100/total,"publicationPercent":published*100/total as u64,"lastPublishedAt":self.db["rootPublishedAt"],
      "nextPendingRegions":self.regions.iter().filter(|r|entries[id(r)]["corpusKey"].is_null()).take(10).map(id).collect::<Vec<_>>()},
@@ -652,7 +656,7 @@ impl Job<'_> {
         }
         save(&self.root.join(key), &catalog)
     }
-    fn score(&mut self, inputs: &[(String, PathBuf)]) -> Result<(PathBuf, Value)> {
+    fn frozen(&self, ids: &[String], total: u64) -> Result<Option<(PathBuf, Value)>> {
         let base = self.work.join("stats");
         let file = base.join("scoring-stats.json");
         recover(&base)?;
@@ -665,19 +669,16 @@ impl Job<'_> {
             &base
         };
         let old = load(&candidate.join("scoring-stats.json"), Value::Null)?;
-        let total: u64 = inputs
-            .iter()
-            .filter_map(|(k, _)| self.db["regions"][k]["docs"].as_u64())
-            .sum();
         let old_total = old["total"].as_u64().unwrap_or_default();
         let changed = old["inputs"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(id)
-            .ne(inputs.iter().map(|v| v.0.as_str()));
+            .map(|v| v["id"].as_str())
+            .ne(ids.iter().map(|k| Some(k.as_str())));
         let drift = old_total.abs_diff(total) as f64 / (old_total.max(1) as f64);
         if changed
+            || old_total == 0
             || old["format"] != "rfscoringstats-v1"
             || old["analysis"]
                 != json!({"profile":"multi-v1","languages":["en","fr"],"primary":"en","languageField":"","detect":true,"stemming":"light","stopwords":"default","foldDiacritics":true,"minLength":2})
@@ -685,32 +686,56 @@ impl Job<'_> {
             || drift > self.config["statsDriftRatio"].as_f64().unwrap_or(0.1)
             || !old["df_file"].as_str().is_some_and(|f| {
                 Path::new(f).file_name().and_then(|v| v.to_str()) == Some(f)
-                    && candidate.join(f).is_file()
+                    && candidate
+                        .join(f)
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() > 4)
             })
         {
-            ensure!(
-                self.args.regions.is_empty() || self.args.partial,
-                "global stats regeneration requires a complete run"
-            );
-            self.progress("scoring", "")?;
-            let summary = stage(&base, |tmp| {
-                rf_search::stats(inputs, tmp)?;
-                read(&tmp.join("scoring-stats.json"))
-            })?;
-            ensure!(
-                summary["total"] == total,
-                "stats do not match extracted total"
-            );
-            self.db["session"]["forcedStats"] = json!(true);
-            self.checkpoint()?;
-            Ok((file, summary))
-        } else {
-            Ok((candidate.join("scoring-stats.json"), old))
+            return Ok(None);
         }
+        Ok(Some((candidate.join("scoring-stats.json"), old)))
+    }
+    fn score(&mut self, inputs: &[(String, PathBuf)]) -> Result<(PathBuf, Value)> {
+        let ids: Vec<_> = inputs.iter().map(|(k, _)| k.clone()).collect();
+        let total = ids
+            .iter()
+            .filter_map(|k| self.db["regions"][k]["docs"].as_u64())
+            .sum();
+        if let Some(stats) = self.frozen(&ids, total)? {
+            return Ok(stats);
+        }
+        let base = self.work.join("stats");
+        let file = base.join("scoring-stats.json");
+        ensure!(
+            self.args.regions.is_empty() || self.args.partial,
+            "global stats regeneration requires a complete run"
+        );
+        self.progress("scoring", "")?;
+        let summary = stage(&base, |tmp| {
+            rf_search::stats(inputs, tmp)?;
+            read(&tmp.join("scoring-stats.json"))
+        })?;
+        ensure!(
+            summary["total"] == total,
+            "stats do not match extracted total"
+        );
+        self.db["session"]["forcedStats"] = json!(true);
+        self.checkpoint()?;
+        Ok((file, summary))
     }
 }
 impl Workers<'_, '_> {
     fn build(&self, region: &Value, stats: &Path, stats_key: &str) -> Result<PathBuf> {
+        self.search(region, stats, stats_key, false)
+    }
+    fn search(
+        &self,
+        region: &Value,
+        stats: &Path,
+        stats_key: &str,
+        early: bool,
+    ) -> Result<PathBuf> {
         let k = id(region);
         let prefix = format!("shards/{k}");
         let dest = self.root.join(&prefix);
@@ -726,7 +751,9 @@ impl Workers<'_, '_> {
         let complete = dest.join("manifest.min.json").is_file()
             && dest.join("_build/identity.json").is_file()
             && read(&dest.join("_build/identity.json"))? == identity
-            && (published || entry["cleaned"] != true)
+            && (published
+                || entry["cleaned"] != true
+                || (self.store.is_some() && entry["stagedFingerprint"] == identity))
             && ["terms.jsonl.gz", "suggest.jsonl.gz", "types.json"]
                 .iter()
                 .all(|name| dest.join("_build").join(name).is_file());
@@ -795,21 +822,40 @@ impl Workers<'_, '_> {
             entry["schema"] = json!(schema);
             entry["cleaned"] = json!(remote && update && !dest.join("docs/packs").is_dir());
             entry["uploadedFingerprint"] = Value::Null;
+            entry["stagedFingerprint"] = Value::Null;
             job.checkpoint()?;
         }
         if let Some(store) = &self.store {
-            if self.lock().db["regions"][k]["uploadedFingerprint"] != identity {
-                self.progress("uploading", k)?;
-                store.tree(&dest, &prefix)?;
+            let row = self.lock().db["regions"][k].clone();
+            let staged = row["stagedFingerprint"] == identity;
+            if row["uploadedFingerprint"] != identity && !(early && staged) {
+                self.progress(if early { "staging" } else { "uploading" }, k)?;
+                let mode = if early {
+                    Tree::SearchPacks
+                } else if staged {
+                    Tree::SearchMetadata
+                } else {
+                    Tree::All
+                };
+                store.upload_tree(&dest, &prefix, mode)?;
                 let mut job = self.lock();
-                job.db["regions"][k]["uploadedFingerprint"] = json!(identity);
+                let row = &mut job.db["regions"][k];
+                if early {
+                    row["stagedFingerprint"] = json!(identity);
+                    eprintln!("[{}] staged search packs {k}", now());
+                } else {
+                    row["uploadedFingerprint"] = json!(identity);
+                    row["stagedFingerprint"] = Value::Null;
+                }
                 job.checkpoint()?;
             }
             if !self.args.keep_artifacts || self.args.prune {
                 let mut job = self.lock();
                 let row = &job.db["regions"][k];
                 ensure!(
-                    row["builtFingerprint"] == identity && row["uploadedFingerprint"] == identity,
+                    row["builtFingerprint"] == identity
+                        && (row["uploadedFingerprint"] == identity
+                            || (early && row["stagedFingerprint"] == identity)),
                     "cleanup identity mismatch"
                 );
                 // Persist the pruning flag first so a killed cleanup cannot be mistaken
@@ -820,7 +866,9 @@ impl Workers<'_, '_> {
                 prune_shard(&dest)?;
             }
         }
-        self.lock().promote(k)?;
+        if !early {
+            self.lock().promote(k)?;
+        }
         Ok(dest)
     }
 }
@@ -1028,6 +1076,25 @@ impl Job<'_> {
                 .iter()
                 .filter_map(|r| Task::plan(self, r, &prepared).transpose())
                 .collect::<Result<Vec<_>>>()?;
+            let live: Value = prior
+                .as_ref()
+                .and_then(|pair| pair.1.bytes.as_deref())
+                .map(serde_json::from_slice)
+                .transpose()?
+                .unwrap_or(Value::Null);
+            let baseline = self.early_baseline(&ids, &live)?;
+            let planned: HashSet<_> = tasks.iter().map(Task::id).collect();
+            let ready = self
+                .regions
+                .iter()
+                .filter(|r| {
+                    baseline.is_some()
+                        && !planned.contains(id(r))
+                        && self.db["session"]["done"][id(r)] == true
+                })
+                .cloned()
+                .collect();
+            self.db["run"]["streamingSearch"] = json!(baseline.is_some());
             let failed = std::sync::Mutex::new(Vec::new());
             let reserve = self.reserve;
             self.db["run"]["downloadWorkers"] = json!(workers);
@@ -1040,54 +1107,64 @@ impl Job<'_> {
                 self.progress("acquiring", first.id())?;
             }
             let group = Workers::new(self);
-            parallel::schedule(
-                group.args.region_workers,
-                || group.headroom(),
-                |submit| {
-                    downloads::stream(
-                        tasks,
-                        workers,
-                        |task, cancel| {
-                            task.fetch(&client, &group.budget, reserve, || {
+            group.stream_search(baseline, ready, |search, gate| {
+                parallel::schedule(
+                    group.args.region_workers,
+                    || group.headroom(),
+                    |submit| {
+                        downloads::stream(
+                            tasks,
+                            workers,
+                            |task, cancel| {
+                                task.fetch(&client, &group.budget, reserve, || {
+                                    group.check()?;
+                                    ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
+                                    Ok(())
+                                })
+                            },
+                            |(r, result)| {
                                 group.check()?;
-                                ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
-                                Ok(())
-                            })
-                        },
-                        |(r, result)| {
-                            group.check()?;
-                            let light = result.as_ref().is_ok_and(|ready| {
-                                parallel::light_region(
-                                    ready.source.size,
-                                    address_records(&prepared, id(&r)),
-                                )
-                            });
-                            submit((r, result), light)
-                        },
-                    )
-                },
-                |(r, result)| {
-                    group.check()?;
-                    let k = id(&r);
-                    group.progress("acquiring", k)?;
-                    let outcome = result.and_then(|input| group.region(&r, &prepared, input));
-                    if let Err(e) = outcome {
+                                let light = result.as_ref().is_ok_and(|ready| {
+                                    parallel::light_region(
+                                        ready.source.size,
+                                        address_records(&prepared, id(&r)),
+                                    )
+                                });
+                                submit((r, result, light), light)
+                            },
+                        )
+                    },
+                    |(r, result, light)| {
                         group.check()?;
-                        room(&group.args.work, reserve, 0)?;
-                        eprintln!("{k} acquisition failed: {e:#}");
-                        let mut failed = failed.lock().unwrap();
-                        failed.push(k.to_string());
-                        ensure!(
-                            failed.len() < 5,
-                            "incomplete acquisition: {}",
-                            failed.join(", ")
-                        );
-                    } else {
-                        group.lock().db["session"]["done"][k] = json!(true);
-                    }
-                    group.finish(k)
-                },
-            )?;
+                        let k = id(&r);
+                        let outcome = gate.run(&group, light, || {
+                            group.progress("acquiring", k)?;
+                            result.and_then(|input| group.region(&r, &prepared, input))
+                        });
+                        let completed = outcome.is_ok();
+                        if let Err(e) = outcome {
+                            group.check()?;
+                            room(&group.args.work, reserve, 0)?;
+                            eprintln!("{k} acquisition failed: {e:#}");
+                            let mut failed = failed.lock().unwrap();
+                            failed.push(k.to_string());
+                            ensure!(
+                                failed.len() < 5,
+                                "incomplete acquisition: {}",
+                                failed.join(", ")
+                            );
+                        } else {
+                            group.lock().db["session"]["done"][k] = json!(true);
+                        }
+                        group.finish(k)?;
+                        if let (true, Some(tx)) = (completed, search) {
+                            tx.send(r)
+                                .map_err(|_| anyhow::anyhow!("search worker stopped"))?;
+                        }
+                        Ok(())
+                    },
+                )
+            })?;
             let failed = failed.into_inner().unwrap();
             ensure!(
                 failed.is_empty(),

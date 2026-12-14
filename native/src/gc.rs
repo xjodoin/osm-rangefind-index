@@ -770,7 +770,17 @@ fn run_at(
     let mut inventory = list(store, &prefix)?;
     inventory.cache = state.parent().map(|work| work.join("public/rangefind"));
     publication.unchanged(store)?;
-    let (refs, shards, resolved) = publication.resolve(store, &inventory)?;
+    let (mut refs, shards, resolved) = publication.resolve(store, &inventory)?;
+    // During a paused run these packs have no live manifest yet. The next
+    // successful activation clears the marker and normal grace rules resume.
+    if let Some(work) = state.parent() {
+        let db = load(&work.join("native-v1/state.json"), Value::Null)?;
+        for (k, row) in db["regions"].as_object().into_iter().flatten() {
+            if row["stagedFingerprint"].is_string() && crate::valid_id(k) {
+                refs.dirs.insert(format!("shards/{k}"));
+            }
+        }
+    }
     let prior = load(state, Value::Null)?;
     let previous =
         if prior["version"] == 2 && prior["bucket"] == bucket && prior["prefix"] == prefix {
@@ -907,6 +917,38 @@ mod tests {
         assert!(store.previous(OLD)?.bytes.is_none());
         assert!(store.previous(ROAD)?.bytes.is_some());
         assert_eq!(crate::read(&state)?["candidates"], json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn staged_packs_are_protected_across_a_paused_run() -> Result<()> {
+        let store = fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state.json");
+        let report = tmp.path().join("report.json");
+        let db = tmp.path().join("native-v1/state.json");
+        let now = Utc::now();
+        let scan = |day| {
+            run_at(
+                &store,
+                "bucket",
+                true,
+                (7, 7),
+                &state,
+                &report,
+                now + Duration::days(day),
+            )
+        };
+        assert_eq!(scan(0)?["pendingObjects"], 1);
+        crate::save(
+            &db,
+            &json!({"regions":{"q":{"stagedFingerprint":"building"}}}),
+        )?;
+        assert_eq!(scan(9)?["pendingObjects"], 0);
+        assert!(store.previous(OLD)?.bytes.is_some());
+        crate::save(&db, &json!({"regions":{"q":{"stagedFingerprint":null}}}))?;
+        assert_eq!(scan(10)?["pendingObjects"], 1);
+        assert_eq!(scan(18)?["deletedObjects"], 1);
         Ok(())
     }
 

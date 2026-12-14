@@ -225,8 +225,23 @@ Actual peak usage depends on region contents.
 
 The workers share one checkpoint writer, disk budget and upload pool.
 `run.activeRegions` in `work/native-v1/state.json` shows concurrent stages.
-Scoring waits for acquisition. Routing and root publication wait for all
-shards and retain configured order. Changing worker counts or deadlines
+On a full refresh, the Rust builder can start search as each region finishes
+acquisition and road processing. It also picks up completed regions from
+the current session on restart. Search shares both worker slots and the
+same memory and disk checks as acquisition. Only two additional ready
+regions can wait in the queue during a run.
+
+Early builds require the published region order and a compatible frozen
+scoring baseline. The worker uploads content-addressed search packs to
+their final R2 keys, checkpoints `stagedFingerprint` and prunes local packs.
+The status file reports `index.stagedShards` separately from activated
+uploads. Garbage collection protects staged shard prefixes across pauses.
+Existing live manifests and ID maps stay unchanged until all input counts
+pass the scoring drift check. If scoring changes, affected shards rebuild
+with the new statistics. Otherwise only the remaining metadata is uploaded.
+Routing and root publication wait for all shards and retain configured order.
+First builds, forced scoring, subsets and runs without R2 use the normal
+full-corpus scoring pass. Changing worker counts or deadlines
 preserves the active session.
 
 For one full rebuild without a time limit, first let the active job stop at a
