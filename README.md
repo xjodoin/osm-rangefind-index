@@ -308,6 +308,15 @@ The shared lock prevents manual and scheduled maintenance from overlapping.
 to `logs/indexing.log` by default; each service selects its own log file with
 `INDEX_LOG_FILE`.
 
+## Upgrading to Rangefind 0.6.0
+
+The next search update re-extracts regions with extraction schema 12 for
+municipal contours and rebuilds search shards with OSM schema 6 for compact
+display records and population ranking. Plan for a full search rebuild and
+upload across the scheduled windows. Road graph identity stays unchanged.
+Existing search indexes remain readable during rollout. Clients should treat
+empty display strings as optional and use the 0.6.0 runtime for name recovery.
+
 ## How incremental updates work
 
 | Step | Trigger | Cost when unchanged |

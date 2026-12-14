@@ -140,7 +140,8 @@ const RANGEFIND_VERSION = taskRequire("rangefind/package.json").version;
 // Runtime-only releases must not invalidate every published shard. Keep this
 // at the newest Rangefind release that changed builder output or analysis
 // semantics, and bump it deliberately when artifacts really must be rebuilt.
-const RANGEFIND_BUILDER_VERSION = "0.4.13";
+// 0.6.0 uses OSM schema 6. Delta builds alone leave the old display rows in place.
+const RANGEFIND_BUILDER_VERSION = "0.6.0";
 // Route artifacts are versioned independently from search artifacts. Rangefind
 // 0.4.13 changes authority/suggestion output; 0.4.14 optimizes extraction,
 // 0.4.15 streams serialization, 0.4.16 bounds SCC materialization, 0.4.17
@@ -192,9 +193,8 @@ const ACQUISITION_RETRY_BASE_MS = Math.max(
 );
 // Keep this synchronized with Rangefind's PBF extraction schema so a package
 // upgrade cannot reuse a corpus produced by an older extractor before
-// extractOsmPlaces sees it. Schema 11 adds normalized alternate names and
-// fallback identities.
-const OSM_EXTRACTION_SCHEMA_VERSION = 11;
+// extractOsmPlaces sees it. Schema 12 adds simplified municipal boundaries.
+const OSM_EXTRACTION_SCHEMA_VERSION = 12;
 
 function parseArgs(argv) {
   const args = {
