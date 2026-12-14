@@ -361,16 +361,52 @@ impl Job<'_> {
             self.base(k)
         }
     }
+    // Keep both names readable until state.json durably names the new base.
+    // On replay, rename of two links to the same inode can be a no-op.
     fn promote(&mut self, k: &str) -> Result<()> {
-        if self.db["regions"][k]["pending"] == true {
-            let pending = self.pending(k);
-            // Invalidate the legacy enrichment identity before replacing its bytes.
-            remove(&self.data(k).join("osm-enriched-places.jsonl.meta.json"))?;
-            fs::rename(pending, self.base(k))?;
-            #[cfg(unix)]
-            File::open(self.data(k))?.sync_all()?;
-            self.db["regions"][k]["pending"] = json!(false);
-            self.checkpoint()?;
+        if self.db["regions"][k]["pending"] != true {
+            return Ok(());
+        }
+        let pending = self.pending(k);
+        let data = self.data(k);
+        let link = data.join(".promoting-enriched.gz");
+        let file = File::open(&pending)?;
+        ensure!(
+            self.db["regions"][k]["bytes"] == file.metadata()?.len(),
+            "incomplete pending input for {k}"
+        );
+        file.sync_all()?;
+        if link.try_exists()? {
+            fs::remove_file(&link)?;
+        }
+        fs::hard_link(&pending, &link)?;
+        remove(&data.join("osm-enriched-places.jsonl.meta.json"))?;
+        fs::rename(&link, self.base(k))?;
+        if link.try_exists()? {
+            fs::remove_file(&link)?;
+        }
+        #[cfg(unix)]
+        File::open(&data)?.sync_all()?;
+        self.db["regions"][k]["pending"] = json!(false);
+        self.checkpoint()?;
+        fs::remove_file(pending)?;
+        Ok(())
+    }
+    // A crash after the checkpoint may leave a second name for the base.
+    // Never remove a distinct file, even if it has the expected length.
+    #[cfg(unix)]
+    fn recover_promotion(&self, k: &str) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let pending = self.pending(k);
+        if self.db["regions"][k]["pending"] == false
+            && pending.try_exists()?
+            && self.base(k).try_exists()?
+        {
+            let a = pending.metadata()?;
+            let b = self.base(k).metadata()?;
+            if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+                fs::remove_file(pending)?;
+            }
         }
         Ok(())
     }
@@ -549,7 +585,8 @@ impl Workers<'_, '_> {
             &source.path,
             &dir,
             graphs.iter().filter(|g| g.build).count(),
-        )?;
+        )?
+        .with_partition_cache();
         for Graph {
             profile,
             identity,
@@ -562,9 +599,14 @@ impl Workers<'_, '_> {
             let dest = self.root.join(&path);
             if build {
                 self.progress("roads", &format!("{k}/{profile}"))?;
-                let manifest = match budget.with_room(&dir, self.reserve, source.size, || {
-                    stage(&dest, |tmp| roads.build(tmp, &profile, &config))
-                }) {
+                let manifest = match budget.with_room(
+                    &dir,
+                    self.reserve,
+                    source
+                        .size
+                        .saturating_add(rf_roads::PARTITION_BYTES_PER_PROFILE),
+                    || stage(&dest, |tmp| roads.build(tmp, &profile, &config)),
+                ) {
                     Err(e) if e.is::<rf_roads::NoNetwork>() => {
                         let mut job = self.lock();
                         job.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"unavailable":true,"reason":e.to_string()});
@@ -816,6 +858,16 @@ impl Workers<'_, '_> {
             );
             let mut config = region.clone();
             config["docPageSize"] = json!(8);
+            config["adaptiveDocPages"] = json!(true);
+            config["docs"] = entry["docs"].clone();
+            config["osmDocs"] = entry["enrichment"]["osmDocs"].clone();
+            if config["osmDocs"].is_null()
+                && entry["additionalSources"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+            {
+                config["osmDocs"] = entry["docs"].clone();
+            }
             config["additionalSources"] = entry["additionalSources"].clone();
             config["scoringStats"] = json!(stats);
             config["meta"] = json!({"generator":"osm-rangefind-index-rust","generated_by":self.lock().config["publisher"],"region":k,"data_version":entry["pbfLastModified"]});
@@ -1059,6 +1111,10 @@ impl Job<'_> {
             .iter()
             .map(|r| id(r).to_string())
             .collect::<Vec<_>>();
+        #[cfg(unix)]
+        for k in &ids {
+            self.recover_promotion(k)?;
+        }
         let mut prior = if let Some(store) = &self.store {
             let pair = (
                 store.previous("manifest.json")?,

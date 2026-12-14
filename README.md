@@ -243,12 +243,27 @@ objects before refreshing direct regional URLs. The final scoring check
 still runs. A change of baseline rebuilds affected shards. Cross-region
 routing tables wait for all shards and retain the configured order.
 
-The production search pipeline stores documents once, in groups of eight.
+The production search pipeline stores each display record once. New
+generations sample up to 128 documents and choose 8, 16 or 32 rows per
+compressed column page. Repeated street, city and country strings share
+the gzip dictionary within each page. Larger pages reduce storage and can
+increase transfer for scattered hits. New pages retain aliases so readers
+can verify exact names. The ID map stores one JSON string per record
+(`rf-id-map-ordinal-v1`). Its zero-based ordinal supplies the local ID.
+Incremental updates also accept the previous explicit ID pairs.
 Upgrade JS, Rust and WASM clients to Rangefind commit `003ad87` or a
 compatible release before using these shards. Version 0.6.2 may miss results.
 The builder converts dense checkpoints by replaying only display fields
 from the saved corpus and verifying its ordered SHA-256. It reuses postings,
 facets, roads and scoring. Regions with spatial capsules keep dense records.
+Use Rangefind `0b62a8c` or later for JS updates and compaction of ordinal maps.
+
+Incremental search still streams both inputs and checks the ordered corpus
+digest. It compares unchanged rows and quarter-degree cells inside windows
+of up to 8,192 rows or roughly 8 MiB, sending only unmatched rows to the
+disk-backed ID join. Moves between windows and cells still meet by ID.
+Full builds and compaction still process every document. The [road cache](native/roads/README.md)
+can reuse unchanged routing shortcuts on subsequent runs.
 
 Before publishing, the worker checks pack inventories, decodes directory
 roots and queries the staged objects using the Rangefind reader. It repairs
@@ -307,7 +322,11 @@ to `logs/indexing.log` by default; each service selects its own log file with
 - The first native run can reuse verified schema 3 provider partitions and
   compatible global scoring statistics. It rebuilds the legacy regional
   outputs once. Each region retains a compressed corpus and a pending
-  replacement until promotion. The old Node job must be stopped before
+  replacement until promotion. During streaming publication, once the worker
+  verifies the uploaded packs, both root manifests and the versioned shard,
+  it can replace the old input immediately. A hard link keeps the replacement
+  readable at both names until the new state is durable. A deferred region
+  retains its pending input until final publication. The old Node job must be stopped before
   switching. Keep its configuration and provider directories intact.
 - Global scoring stays frozen until coverage changes or the document count
   drifts past `statsDriftRatio`. Use `--force-stats` to refresh explicitly.

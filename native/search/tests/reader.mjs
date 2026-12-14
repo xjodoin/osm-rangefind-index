@@ -27,7 +27,9 @@ async function checkGc(dir) {
 }
 for (const dir of process.argv.slice(2)) await checkGc(dir);
 
-const grouped = process.env.RF_DOC_PAGE_SIZE === "8";
+const requestedSize = Number(process.env.RF_DOC_PAGE_SIZE);
+const grouped = [8, 16, 32].includes(requestedSize);
+const adaptive = grouped && process.env.RF_ADAPTIVE_DOC_PAGES === "true";
 const work = mkdtempSync(join(tmpdir(), "rf-native-reader-"));
 try {
   const input = join(work, "places.gz");
@@ -60,11 +62,22 @@ try {
   assert.equal(manifest.features.geoCategoryCells, true);
   assert.equal(manifest.features.geoCapsules, !grouped);
   if (grouped) {
-    assert.equal(manifest.docs.pages.page_size, 8);
-    assert.equal(manifest.docs.pages.pointers.count, Math.ceil(docs.length / 8));
+    const size = manifest.docs.pages.page_size;
+    if (adaptive) {
+      assert.ok([8, 16, 32].includes(size));
+      assert.equal(manifest.id_map_format, "rf-id-map-ordinal-v1");
+    } else {
+      assert.equal(size, requestedSize);
+    }
+    assert.equal(manifest.docs.pages.pointers.count, Math.ceil(docs.length / size));
     assert.equal(manifest.docs.pointers, undefined);
   }
   const client = await createNodeSearch({ source });
+  if (adaptive) {
+    assert.deepEqual(manifest.initial_results[0].aliases, docs[0].aliases);
+    const [first] = await client.hydrateRows([[0, 0]], { preferDocPages: false });
+    assert.deepEqual(first.aliases, docs[0].aliases);
+  }
   const branded = await client.search({ q: "demo", filters: { facets: { brand: ["Brand 39"] } }, size: 10 });
   assert.deepEqual(branded.results.map(row => row.index).sort((a, b) => a - b), [39, 4096]);
   const text = await client.search({ q: "cafe rose" });

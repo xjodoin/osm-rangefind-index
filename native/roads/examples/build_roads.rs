@@ -1,24 +1,45 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
 fn main() -> anyhow::Result<()> {
-    let args: Vec<_> = std::env::args().collect();
+    let args: Vec<_> = env::args().collect();
     anyhow::ensure!(
         args.len() >= 4,
         "usage: build_roads input.osm.pbf output car|bike|foot|all|all-direct [options-json]"
     );
     let config = serde_json::from_str(args.get(4).map(String::as_str).unwrap_or("{}"))?;
-    let output = std::path::Path::new(&args[2]);
-    if matches!(args[3].as_str(), "all" | "all-direct") {
-        std::fs::create_dir_all(output)?;
-        let pending = if args[3] == "all" { 3 } else { 1 };
-        let mut source = rf_roads::Source::new(args[1].as_ref(), output, pending)?;
-        for profile in ["car", "bike", "foot"] {
-            println!("{}", source.build(&output.join(profile), profile, &config)?);
-        }
-        eprintln!("Shared scratch bytes: {}", source.scratch_bytes());
+    let output = Path::new(&args[2]);
+    let all = matches!(args[3].as_str(), "all" | "all-direct");
+    let profiles: &[&str] = if all {
+        &["car", "bike", "foot"]
     } else {
-        println!(
-            "{}",
-            rf_roads::build(args[1].as_ref(), output, &args[3], &config)?
-        );
+        &[&args[3]]
+    };
+    let pending = if args[3] == "all" { profiles.len() } else { 1 };
+    let cache = env::var_os("ROAD_CACHE_DIR").map(PathBuf::from);
+    let scratch = cache.as_deref().unwrap_or(output);
+    if all || cache.is_some() {
+        fs::create_dir_all(scratch)?;
+    }
+    let mut source = rf_roads::Source::new(args[1].as_ref(), scratch, pending)?;
+    if cache.is_some() {
+        source = source.with_partition_cache();
+    }
+    for profile in profiles {
+        let dir = if all {
+            output.join(profile)
+        } else {
+            output.to_owned()
+        };
+        println!("{}", source.build(&dir, profile, &config)?);
+        if cache.is_some() {
+            eprintln!("{profile} {:?}", source.partition_stats());
+        }
+    }
+    if all {
+        eprintln!("Shared scratch bytes: {}", source.scratch_bytes());
     }
     Ok(())
 }

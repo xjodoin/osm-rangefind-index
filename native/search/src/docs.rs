@@ -85,10 +85,17 @@ pub fn payload(doc: &Value, index: u32) -> Result<Value> {
     Ok(display)
 }
 
-const PAGE_SIZE: usize = 8;
+const PAGE_SIZES: [usize; 3] = [8, 16, 32];
+pub(crate) const ORDINAL_MAP: &str = "rf-id-map-ordinal-v1";
+fn supported(size: &Value) -> bool {
+    PAGE_SIZES.iter().any(|&n| *size == n)
+}
+pub(crate) fn adaptive(config: &Value) -> bool {
+    grouped(config) && config["adaptiveDocPages"] == true
+}
 pub fn grouped(config: &Value) -> bool {
     // Spatial capsules re-read individual display members in KD order.
-    config["docPageSize"] == PAGE_SIZE && config["overrides"]["geoCapsules"] != true
+    supported(&config["docPageSize"]) && config["overrides"]["geoCapsules"] != true
 }
 
 /// A generation must use the requested display layout. Directory presence
@@ -97,7 +104,7 @@ pub(crate) fn reusable(dir: &Path, docs: &Value, grouped: bool, remote: bool) ->
     let (folder, pointers) = if grouped {
         let pages = &docs["pages"];
         if !docs["pointers"].is_null()
-            || pages["page_size"] != PAGE_SIZE
+            || !supported(&pages["page_size"])
             || pages["encoding"] != "rfdocpagecols-v1"
         {
             return false;
@@ -124,7 +131,79 @@ pub(crate) fn reusable(dir: &Path, docs: &Value, grouped: bool, remote: bool) ->
                 })))
 }
 
+// Each shard or generation must advertise a single page size. Keep only
+// the first sixteen groups of eight encoded rows and probe their compressed
+// lengths, preserving column boundaries. This needs no second corpus scan.
+type Columns8 = Vec<Vec<u8>>;
+const MIN_PAGE: usize = 8;
+const SAMPLE_GROUPS: usize = 16;
+const SAMPLE_BYTES: usize = 256 * 1024;
+struct Sample {
+    groups: Vec<Columns8>,
+    bytes: usize,
+    mostly_civic: bool,
+}
+impl Sample {
+    fn new(config: &Value) -> Self {
+        // Imported addresses follow OSM rows. A short OSM prefix is not
+        // representative if civic imports make up at least 75% of the shard.
+        let mostly_civic = matches!((config["docs"].as_u64(),config["osmDocs"].as_u64()),
+            (Some(n),Some(osm)) if n>0 && osm<=n/4);
+        Self {
+            groups: Vec::new(),
+            bytes: 0,
+            mostly_civic,
+        }
+    }
+
+    fn page(groups: &[Columns8]) -> Vec<u8> {
+        let fields = groups[0].len();
+        let mut raw = Vec::with_capacity(16 + groups.iter().flatten().map(Vec::len).sum::<usize>());
+        raw.extend_from_slice(b"RFPC");
+        raw.seq(&[1, groups.len() * MIN_PAGE, fields]);
+        for field in 0..fields {
+            for group in groups {
+                raw.extend_from_slice(&group[field]);
+            }
+        }
+        raw
+    }
+
+    fn costs(&self, size: usize) -> (usize, usize) {
+        let mut total = 0;
+        let mut peak = 0;
+        for group in self.groups.chunks_exact(size / MIN_PAGE) {
+            let len = crate::binary::compressed(&Self::page(group)).len();
+            total += len;
+            peak = peak.max(len);
+        }
+        (total.div_ceil(SAMPLE_GROUPS * MIN_PAGE / size), peak)
+    }
+
+    fn size(&self) -> usize {
+        if self.groups.len() < SAMPLE_GROUPS || self.bytes > SAMPLE_BYTES {
+            return MIN_PAGE;
+        }
+        // A random hit fetches a whole member. Keep typical 16-row reads
+        // around 2 KiB or less, falling back for large display records.
+        let (mean, peak) = self.costs(16);
+        if mean > 2304 || peak > 5120 {
+            return MIN_PAGE;
+        }
+        let (mean, peak) = self.costs(32);
+        // A 75% civic tail averaging 1.5 KiB per page leaves up to
+        // 3.5 KiB for the remaining quarter at a 2 KiB overall target.
+        if (mean <= 1792 && peak <= 3072) || (self.mostly_civic && mean <= 3584 && peak <= 5120) {
+            32
+        } else {
+            16
+        }
+    }
+}
+
 struct Pages {
+    sample: Option<Sample>,
+    size: usize,
     fields: Vec<&'static str>,
     columns: Vec<Vec<u8>>,
     count: usize,
@@ -135,6 +214,7 @@ impl Pages {
         let fields: Vec<_> = ["id", "title"]
             .into_iter()
             .chain(DISPLAY.iter().copied())
+            .chain(adaptive(config).then_some("aliases"))
             .collect();
         let available = std::thread::available_parallelism().map_or(1, usize::from);
         let workers = config["docPageWorkers"]
@@ -142,6 +222,8 @@ impl Pages {
             .filter(|&n| n > 0)
             .map_or(available.saturating_sub(1).clamp(1, 4), |n| n as usize);
         Ok(Self {
+            sample: adaptive(config).then(|| Sample::new(config)),
+            size: config["docPageSize"].as_u64().unwrap() as usize,
             columns: vec![vec![]; fields.len()],
             fields,
             count: 0,
@@ -153,11 +235,38 @@ impl Pages {
             crate::capsules::value(column, &row[field])?;
         }
         self.count += 1;
-        if self.count == PAGE_SIZE {
+        if let Some(sample) = &mut self.sample {
+            if self.count == MIN_PAGE {
+                sample.bytes += self.columns.iter().map(Vec::len).sum::<usize>();
+                sample.groups.push(std::mem::replace(
+                    &mut self.columns,
+                    vec![vec![]; self.fields.len()],
+                ));
+                self.count = 0;
+                if sample.groups.len() == SAMPLE_GROUPS || sample.bytes > SAMPLE_BYTES {
+                    return self.resolve();
+                }
+            }
+            Ok(None)
+        } else if self.count == self.size {
             self.flush()
         } else {
             Ok(None)
         }
+    }
+
+    fn resolve(&mut self) -> Result<Option<Batch>> {
+        let Some(sample) = self.sample.take() else {
+            return Ok(None);
+        };
+        self.size = sample.size();
+        let mut ready = Vec::new();
+        for group in sample.groups.chunks(self.size / MIN_PAGE) {
+            if let Some(batch) = self.pool.push(Sample::page(group))? {
+                ready.extend(batch);
+            }
+        }
+        Ok((!ready.is_empty()).then_some(ready))
     }
     fn flush(&mut self) -> Result<Option<Batch>> {
         if self.count == 0 {
@@ -174,6 +283,7 @@ impl Pages {
     }
 }
 pub struct Docs {
+    compact_ids: bool,
     pages: Option<Pages>,
     rows: Packs,
     ids: GzEncoder<BufWriter<File>>,
@@ -188,12 +298,18 @@ impl Docs {
         } else {
             "docs/packs"
         }))?;
+        let compact_ids = adaptive(config);
         let ids = GzEncoder::new(
             BufWriter::new(File::create(dir.join("docs/id-map.jsonl.gz"))?),
-            Compression::fast(),
+            if compact_ids {
+                Compression::new(6)
+            } else {
+                Compression::fast()
+            },
         );
         let pointers = BufWriter::new(File::create(dir.join("_build/pointers"))?);
         Ok(Self {
+            compact_ids,
             pages,
             rows,
             ids,
@@ -202,7 +318,11 @@ impl Docs {
         })
     }
     pub fn add(&mut self, doc: &Value, index: u32) -> Result<()> {
-        serde_json::to_writer(&mut self.ids, &(&doc["id"], index))?;
+        if self.compact_ids {
+            serde_json::to_writer(&mut self.ids, &doc["id"])?;
+        } else {
+            serde_json::to_writer(&mut self.ids, &(&doc["id"], index))?;
+        }
         self.ids.write_all(b"\n")?;
         if let Some(pages) = self.pages.as_mut() {
             if let Some(batch) = pages.add(doc)? {
@@ -235,7 +355,13 @@ impl Docs {
         Ok(())
     }
     pub fn finish(mut self, dir: &Path, total: u32) -> Result<Value> {
-        let pages = self.pages.take();
+        let mut pages = self.pages.take();
+        if let Some(p) = pages.as_mut() {
+            if let Some(batch) = p.resolve()? {
+                self.store_pages(batch)?;
+            }
+        }
+        let page_size = pages.as_ref().map_or(1, |p| p.size);
         let (fields, total, magic, folder, format, order) = if let Some(mut pages) = pages {
             if let Some(batch) = pages.flush()? {
                 self.store_pages(batch)?;
@@ -245,7 +371,7 @@ impl Docs {
             }
             (
                 Some(pages.fields),
-                total.div_ceil(PAGE_SIZE as u32),
+                total.div_ceil(page_size as u32),
                 b"RFPG",
                 "docs/pages",
                 "rfdocpageptr-v1",
@@ -317,7 +443,7 @@ impl Docs {
             docs["packs"] = json!(0);
             docs["pages"] = json!({
                 "storage":"range-pack-v1","format":"rfdocpage-v1","encoding":"rfdocpagecols-v1","compression":"gzip-member",
-                "fields":fields,"page_size":PAGE_SIZE,"max_overfetch_docs":16,"pointers":pointers,"packs":table.len()
+                "fields":fields,"page_size":page_size,"max_overfetch_docs":16,"pointers":pointers,"packs":table.len()
             });
         } else {
             docs["pointers"] = pointers;

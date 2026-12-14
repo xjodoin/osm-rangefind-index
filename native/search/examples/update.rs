@@ -12,6 +12,9 @@ fn main() -> Result<()> {
     if let Some(size) = env::var_os("RF_DOC_PAGE_SIZE") {
         config["docPageSize"] = json!(size.to_string_lossy().parse::<usize>()?);
     }
+    if let Ok(mode) = env::var("RF_ADAPTIVE_DOC_PAGES") {
+        config["adaptiveDocPages"] = json!(mode.parse::<bool>()?);
+    }
     let m = rf_search::update(&prior, &old, &fresh, &output, &config)?;
     println!(
         "{} documents, {} generations",

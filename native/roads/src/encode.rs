@@ -2,7 +2,7 @@
 //! gzip member. The manifest is the final write, after all pack names exist.
 use crate::{
     extract::{Graph, Point},
-    overlay::{bounds, Hierarchy, Layout},
+    overlay::{bounds, Hierarchy, Layout, PartitionCache},
     profile::{classes, Tables},
 };
 use anyhow::{ensure, Result};
@@ -418,6 +418,7 @@ pub(crate) fn write(
     mode: &str,
     config: &Value,
     pbf_bytes: u64,
+    mut reuse: Option<&mut PartitionCache>,
 ) -> Result<Value> {
     let option =
         |key: &str, default: usize| config[key].as_u64().unwrap_or(default as u64) as usize;
@@ -488,6 +489,7 @@ pub(crate) fn write(
             bucket,
             limits: &mut limits,
             locals: &mut locals,
+            reuse: reuse.as_deref_mut(),
         };
         for (i, pointers) in top_cells.iter_mut().enumerate() {
             let w = &mut writers[shard(i * top_width)];

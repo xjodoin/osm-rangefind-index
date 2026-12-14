@@ -9,12 +9,18 @@ type Roots = Option<(Previous, Previous)>;
 // Publish a versioned manifest pair first. A failed conditional root write
 // leaves the previous shard reachable, including through cached root URLs.
 // Cross-region routing tables are only safe to switch as a complete set.
-fn publish(store: &Store, prior: &mut Roots, dir: &Path, k: &str, drift: f64) -> Result<()> {
+fn publish(
+    store: &Store,
+    prior: &mut Roots,
+    dir: &Path,
+    k: &str,
+    drift: f64,
+) -> Result<Option<u64>> {
     let Some(pair) = prior.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(bytes) = pair.1.bytes.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     let mut root: Value = serde_json::from_slice(bytes)?;
     if !root["text_routing"].is_null()
@@ -28,7 +34,7 @@ fn publish(store: &Store, prior: &mut Roots, dir: &Path, k: &str, drift: f64) ->
             .as_ref()
             != Some(&root)
     {
-        return Ok(());
+        return Ok(None);
     }
     let compact = fs::read(dir.join("manifest.min.json"))?;
     let m: Value = serde_json::from_slice(&compact)?;
@@ -36,7 +42,7 @@ fn publish(store: &Store, prior: &mut Roots, dir: &Path, k: &str, drift: f64) ->
         || m["analysis"] != rangefind::analysis::default_analysis_profile()
         || m["meta"]["region"] != k
     {
-        return Ok(());
+        return Ok(None);
     }
     let prefix = format!("shards/{k}");
     let stem = format!("manifest.{}", &hash(&compact)[..24]);
@@ -52,14 +58,17 @@ fn publish(store: &Store, prior: &mut Roots, dir: &Path, k: &str, drift: f64) ->
         .find(|s| id(s) == k)
         .context("missing shard")?;
     if entry["path"] != format!("{prefix}/") {
-        return Ok(());
+        return Ok(None);
     }
     let count = total
         .checked_sub(entry["total"].as_u64().context("old count")?)
         .and_then(|n| n.checked_add(m["total"].as_u64()?))
         .context("invalid shard count")?;
     if frozen.abs_diff(count) as f64 > drift * frozen as f64 {
-        return Ok(());
+        return Ok(None);
+    }
+    if entry["manifest"] == name && entry["total"] != m["total"] {
+        return Ok(None);
     }
     if entry["manifest"] != name {
         store.send(
@@ -102,7 +111,12 @@ fn publish(store: &Store, prior: &mut Roots, dir: &Path, k: &str, drift: f64) ->
     {
         store.upload_tree(dir, &prefix, Tree::SearchMetadata)?;
     }
-    Ok(())
+    // Require a readable versioned manifest even when replaying a staged
+    // checkpoint from a prior process. A failed verification retains both inputs.
+    if store.previous(&format!("{prefix}/{name}"))?.bytes.as_ref() != Some(&compact) {
+        return Ok(None);
+    }
+    Ok(m["total"].as_u64())
 }
 
 pub(super) struct Baseline {
@@ -203,6 +217,30 @@ impl Gate {
 }
 
 impl Workers<'_, '_> {
+    fn retire_input(&self, k: &str, published: Option<u64>) -> Result<()> {
+        let Some(total) = published else {
+            return Ok(());
+        };
+        if self.args.keep_artifacts && !self.args.prune {
+            return Ok(());
+        }
+        let mut job = self.lock();
+        let entry = &job.db["regions"][k];
+        if entry["pending"] == true
+            && entry["docs"] == total
+            && entry["corpusKey"].is_string()
+            && entry["builtFingerprint"].is_string()
+            && entry["builtFingerprint"] == entry["stagedFingerprint"]
+        {
+            let bytes = job.base(k).metadata().map_or(0, |f| f.len());
+            job.promote(k)?;
+            eprintln!(
+                "[{}] promoted verified input {k}, previous base {bytes} bytes",
+                now()
+            );
+        }
+        Ok(())
+    }
     pub(super) fn stream_search(
         &self,
         baseline: Option<Baseline>,
@@ -240,13 +278,14 @@ impl Workers<'_, '_> {
                         let drift = self.lock().config["statsDriftRatio"]
                             .as_f64()
                             .unwrap_or(0.1);
-                        publish(
+                        let published = publish(
                             self.store.as_ref().context("missing store")?,
                             prior,
                             &dir,
                             k,
                             drift,
                         )?;
+                        self.retire_input(k, published)?;
                         self.finish(k)
                     })?;
                 }
@@ -390,7 +429,21 @@ mod tests {
             group.search(r, &stats, &digest(&summary), true)?;
             assert_eq!(store.previous(&key)?.bytes.unwrap(), b"live");
             let updated = read(&dir.join("manifest.min.json"))?;
-            assert_eq!(updated["docs"]["pages"]["pointers"]["file"], pointer);
+            let new_pointer = updated["docs"]["pages"]["pointers"]["file"]
+                .as_str()
+                .unwrap();
+            if k == "a" {
+                // Dense conversion retains the legacy field list. Adaptive
+                // pages also carry the aliases column.
+                assert_ne!(new_pointer, pointer);
+                assert!(updated["id_map_format"].is_null());
+            } else {
+                assert_eq!(new_pointer, pointer);
+            }
+            assert!(store
+                .previous(&format!("{prefix}/{new_pointer}"))?
+                .bytes
+                .is_some());
             assert!(!dir.join("docs/page-packs").exists());
             assert!(store.previous(&facet)?.bytes.is_some());
             let compact = fs::read(dir.join("manifest.min.json"))?;
@@ -409,7 +462,11 @@ mod tests {
                     store.previous("manifest.json")?,
                     store.previous("manifest.min.json")?,
                 ));
-                publish(&store, &mut prior, &dir, k, 0.1)?;
+                let published = publish(&store, &mut prior, &dir, k, 0.1)?;
+                assert_eq!(published, if routed { None } else { Some(12) });
+                group.retire_input(k, published)?;
+                assert_eq!(group.lock().pending(k).is_file(), routed);
+                assert_eq!(group.lock().base(k).is_file(), !routed);
                 if routed {
                     assert_eq!(store.previous(&key)?.bytes.unwrap(), b"live");
                 } else {
@@ -425,6 +482,21 @@ mod tests {
                         compact
                     );
                 }
+            }
+            // Simulate crashes on each side of the state.json write.
+            #[cfg(unix)]
+            {
+                let mut job = group.lock();
+                fs::hard_link(job.base(k), job.pending(k))?;
+                job.db["regions"][k]["pending"] = json!(true);
+                job.promote(k)?;
+                fs::hard_link(job.base(k), job.pending(k))?;
+                job.recover_promotion(k)?;
+                assert!(!job.pending(k).exists());
+                fs::write(job.pending(k), b"uncommitted")?;
+                job.recover_promotion(k)?;
+                assert_eq!(fs::read(job.pending(k))?, b"uncommitted");
+                fs::remove_file(job.pending(k))?;
             }
             group.build(r, &stats, &digest(&summary))?;
             assert_eq!(store.previous(&key)?.bytes.unwrap(), compact);

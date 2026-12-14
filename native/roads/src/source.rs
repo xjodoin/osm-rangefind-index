@@ -273,9 +273,9 @@ impl Writer {
         Ok(())
     }
 }
-struct Cursor<'a>(&'a [u8]);
+pub(crate) struct Cursor<'a>(pub(crate) &'a [u8]);
 impl<'a> Cursor<'a> {
-    fn v(&mut self) -> Result<u64> {
+    pub(crate) fn v(&mut self) -> Result<u64> {
         let mut val = 0;
         for shift in (0..=63).step_by(7) {
             let (&b, tail) = self.0.split_first().context("Truncated road cache")?;
@@ -454,6 +454,8 @@ pub struct Source {
     share: bool,
     cache: Option<Cache>,
     identity: Option<(u64, SystemTime)>,
+    reuse: bool,
+    stats: crate::PartitionStats,
 }
 impl Source {
     /// The first build prepares the shared input for two or more pending
@@ -465,7 +467,20 @@ impl Source {
             share: pending > 1,
             cache: None,
             identity: None,
+            reuse: false,
+            stats: Default::default(),
         })
+    }
+    /// Keep a bounded private contraction cache per profile in the scratch
+    /// directory. The directory must survive publication and stay outside
+    /// the public output tree.
+    pub fn with_partition_cache(mut self) -> Self {
+        self.reuse = true;
+        self
+    }
+    /// Cache results for the last successfully built profile.
+    pub fn partition_stats(&self) -> crate::PartitionStats {
+        self.stats
     }
     /// Actual temporary bytes retained between profiles.
     pub fn scratch_bytes(&self) -> u64 {
@@ -486,6 +501,7 @@ impl Source {
             matches!(mode, "car" | "bike" | "foot"),
             "Unknown road profile {mode}"
         );
+        self.stats = Default::default();
         let stamp = self.stamp()?;
         ensure!(
             self.identity.is_none_or(|id| id == stamp),
@@ -513,7 +529,22 @@ impl Source {
         if graph.nodes.len() < 2 || graph.edges.is_empty() {
             return Err(crate::NoNetwork.into());
         }
-        crate::encode::write(output, graph, mode, config, stamp.0)
+        let mut reuse = if self.reuse {
+            std::fs::create_dir_all(output)?;
+            let public = output.canonicalize()?;
+            self.scratch
+                .canonicalize()
+                .ok()
+                .filter(|dir| !dir.starts_with(&public))
+                .map(|dir| crate::overlay::PartitionCache::open(&dir, mode, stamp.0))
+        } else {
+            None
+        };
+        let manifest = crate::encode::write(output, graph, mode, config, stamp.0, reuse.as_mut())?;
+        if let Some(cache) = reuse {
+            self.stats = cache.finish();
+        }
+        Ok(manifest)
     }
 }
 

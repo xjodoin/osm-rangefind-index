@@ -9,6 +9,7 @@ mod overlay;
 mod profile;
 mod source;
 mod turns;
+pub use overlay::{PartitionStats, PARTITION_BYTES_PER_PROFILE};
 pub use source::Source;
 
 /// Valid source, but no connected network for the selected travel mode.

@@ -14,12 +14,32 @@ relations, then reads only the relevant node blocks. All profiles replay
 the same compressed records from an anonymous temporary file. Each build
 returns its own manifest, so the caller can checkpoint and publish that
 profile immediately. Only one graph is in memory at a time. Dropping the
-source releases the scratch space. A single pending profile uses the
-direct path without creating a temporary file.
+source releases the shared input file. A single pending profile reads
+the PBF directly.
 
 The caller owns promotion and disposal of the staging directory.
 `NoNetwork` means a valid extract has fewer than two mutually reachable
 nodes for the selected mode. Treat any other error as a failed build.
+
+## Reuse between builds
+
+Call `Source::new(...)?.with_partition_cache()` to retain routing shortcuts
+between builds in a private, per-region scratch directory. Use an exclusive
+writer for that directory. Each profile has a single checksummed cache of
+up to one eighth of the PBF size, bounded between a 128 KiB allowance and
+an 8 MiB maximum. The three persistent files together occupy at most
+24 MiB. Reserve another 8 MiB for the temporary file during replacement.
+A missing, obsolete or damaged cache triggers normal recomputation.
+
+The builder always refreshes topology, connected components, cell borders,
+cross-cell arcs, portal candidates and the published packs. Only a cell's
+shortest-path calculation is reusable. Its key covers the ordered local
+arcs, boundary nodes, weights for the current time bucket, toll and
+access flags, and physical limits. Reused paths get current global node
+and restriction IDs. Parent cells receive the new child paths before
+checking their own keys. Changed connectivity can therefore invalidate
+shortcuts all the way up the hierarchy. The `partition_stats()` method
+reports reused and rebuilt contractions and retained bytes per build.
 
 ## Verification
 
@@ -41,6 +61,17 @@ be identical.
 time ../target/release/examples/build_roads region.osm.pbf direct all-direct
 time ../target/release/examples/build_roads region.osm.pbf shared all
 diff -qr direct shared
+```
+
+To verify an incremental update, choose two extracts of the same region
+and use a private cache outside the output trees. The example prints the
+cache counters on stderr. Compare the updated tree with a clean build.
+
+```sh
+ROAD_CACHE_DIR=private ../target/release/examples/build_roads old.osm.pbf seed all
+ROAD_CACHE_DIR=private ../target/release/examples/build_roads new.osm.pbf update all
+../target/release/examples/build_roads new.osm.pbf clean all
+diff -qr clean update
 ```
 
 The optional compatibility tests use a separate Rangefind installation

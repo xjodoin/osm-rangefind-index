@@ -49,10 +49,17 @@ const config = {
 const tmp = mkdtempSync(join(tmpdir(), "rf-reader-"));
 try {
   const shared = join(tmp, "shared");
-  execFileSync(exe, [pbf, shared, "all", JSON.stringify(config)]);
+  const { ROAD_CACHE_DIR, ...directEnv } = process.env;
+  const env = { ...directEnv, ROAD_CACHE_DIR: join(tmp, "private") };
+  const previous = structuredClone(config);
+  previous.timeBuckets[0].classFactors.primary = 1.8;
+  previous.portalRegions = [];
+  execFileSync(exe, [pbf, join(tmp, "seed"), "all", JSON.stringify(previous)], { env });
+  execFileSync(exe, [pbf, shared, "all", JSON.stringify(config)], { env });
+  assert.ok(readdirSync(env.ROAD_CACHE_DIR).some(name => name.endsWith(".cache")));
   for (const profile of ["car", "bike", "foot"]) {
     const dir = join(tmp, profile);
-    const build = () => JSON.parse(execFileSync(exe, [pbf, dir, profile, JSON.stringify(config)]));
+    const build = () => JSON.parse(execFileSync(exe, [pbf, dir, profile, JSON.stringify(config)], { env: directEnv }));
     const first = build();
     assert.deepEqual(build(), first, "graph build should be deterministic");
     const read = name => readFileSync(join(dir, name));

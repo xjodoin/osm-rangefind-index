@@ -9,6 +9,10 @@ use crate::{
 use anyhow::{ensure, Result};
 use std::ops::Range;
 
+mod cache;
+pub(crate) use cache::PartitionCache;
+pub use cache::{PartitionStats, PARTITION_BYTES_PER_PROFILE};
+
 pub(crate) struct Layout {
     pub leaves: Vec<Range<usize>>,
     pub widths: Vec<usize>,
@@ -186,6 +190,13 @@ struct Cell {
     arcs: Vec<Arc>,
 }
 impl Cell {
+    fn contract(&self, limits: &mut Table<Limit>) -> Result<Vec<Arc>> {
+        if self.globals.len() >= 4096 {
+            self.shortcuts::<Radix>(limits)
+        } else {
+            self.shortcuts::<MinHeap>(limits)
+        }
+    }
     fn encode(&self, level: usize, id: usize) -> Vec<u8> {
         let mut buf = b"RFRO".to_vec();
         buf.v(3u32);
@@ -292,6 +303,7 @@ pub(crate) struct Hierarchy<'a> {
     pub bucket: &'a Bucket,
     pub limits: &'a mut Table<Limit>,
     pub locals: &'a mut [u32],
+    pub reuse: Option<&'a mut PartitionCache>,
 }
 impl Hierarchy<'_> {
     fn visit(
@@ -356,10 +368,10 @@ impl Hierarchy<'_> {
         if level > 0 {
             emit(level, id, cell.encode(level, id))?
         }
-        if cell.globals.len() >= 4096 {
-            cell.shortcuts::<Radix>(self.limits)
+        if let Some(cache) = self.reuse.as_deref_mut() {
+            cache.contract(&cell, self.locals, self.limits)
         } else {
-            cell.shortcuts::<MinHeap>(self.limits)
+            cell.contract(self.limits)
         }
     }
 

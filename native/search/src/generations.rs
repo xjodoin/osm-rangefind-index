@@ -28,6 +28,7 @@ struct Delta {
     // compressed input once, without retaining payloads or byte offsets.
     rows: HashSet<u32>,
     replaced: HashSet<String>,
+    added: HashSet<String>,
     deleted: usize,
     digest: String,
     total: usize,
@@ -42,55 +43,47 @@ fn changes(
     expected: usize,
     scratch: &Path,
 ) -> Result<Option<Delta>> {
-    let shards = expected.div_ceil(200_000).clamp(1, 128);
-    let mut writers = (0..shards)
+    let shards = expected.div_ceil(200_000).clamp(1, 96);
+    let mut writers = (0..2 * shards)
         .map(|i| File::create(scratch.join(i.to_string())).map(BufWriter::new))
         .collect::<std::io::Result<Vec<_>>>()?;
     let mut changes = Delta {
         rows: HashSet::new(),
         replaced: HashSet::new(),
+        added: HashSet::new(),
         deleted: 0,
         digest: String::new(),
         total: 0,
     };
-    for (side, path) in [old, fresh].into_iter().enumerate() {
-        let mut corpus = Sha256::new();
-        let mut total = 0;
-        scan_bytes(path, |row, line| {
+    let [(count, digest), (new_count, new_digest)] =
+        crate::geodelta::compare(old, fresh, |side, row, line| {
             let identity: Identity = serde_json::from_slice(line)?;
             ensure!(!identity.id.is_empty(), "missing place id");
             let id = identity.id.as_bytes();
             let part = id.iter().fold(0usize, |h, &byte| {
                 h.wrapping_mul(131).wrapping_add(byte as usize)
             }) % shards;
-            let writer = &mut writers[part];
+            let writer = &mut writers[side * shards + part];
             writer.write_all(&[side as u8])?;
             writer.write_all(&u16::try_from(id.len())?.to_le_bytes())?;
             writer.write_all(id)?;
             writer.write_all(&row.to_le_bytes())?;
             writer.write_all(&Sha256::digest(line))?;
-            corpus.update(line);
-            corpus.update(b"\n");
-            total += 1;
             Ok(())
         })?;
-        let digest = hex::encode(corpus.finalize());
-        if side == 0 {
-            if total != expected
-                || digest != fs::read_to_string(previous.join("_build/corpus.sha256"))?
-            {
-                return Ok(None);
-            }
-        } else {
-            changes.total = total;
-            changes.digest = digest;
-        }
+    if count != expected || digest != fs::read_to_string(previous.join("_build/corpus.sha256"))? {
+        return Ok(None);
     }
-    for (i, mut writer) in writers.into_iter().enumerate() {
+    changes.total = new_count;
+    changes.digest = new_digest;
+    for mut writer in writers {
         writer.flush()?;
-        drop(writer);
+    }
+    // All old rows must precede new rows, even for moves across windows.
+    for i in 0..shards {
         let path = scratch.join(i.to_string());
-        let mut input = BufReader::new(File::open(&path)?);
+        let after = scratch.join((i + shards).to_string());
+        let mut input = BufReader::new(File::open(&path)?.chain(File::open(&after)?));
         let mut before = HashMap::new();
         let mut seen = HashSet::new();
         while !input.fill_buf()?.is_empty() {
@@ -114,6 +107,7 @@ fn changes(
                         changes.replaced.insert(id.clone());
                     }
                 } else {
+                    changes.added.insert(id.clone());
                     changes.rows.insert(u32::from_le_bytes(row));
                 }
                 if !seen.insert(id) || changes.rows.len() > MAX_CHANGES {
@@ -128,6 +122,7 @@ fn changes(
         changes.replaced.extend(before.into_keys());
         drop(input);
         fs::remove_file(path)?;
+        fs::remove_file(after)?;
     }
     Ok(Some(changes))
 }
@@ -143,24 +138,43 @@ fn generation(m: &Value, number: usize) -> Value {
         let path = format!("gen-{number:04}/");
         (path.clone(), format!("{path}manifest.min.json"))
     };
-    json!({"path":path,"manifest":manifest,"total":m["total"],"field_stats":m["field_stats"],"id_map":"docs/id-map.jsonl.gz","tombstones":[]})
+    let mut entry = json!({"path":path,"manifest":manifest,"total":m["total"],"field_stats":m["field_stats"],"id_map":"docs/id-map.jsonl.gz","tombstones":[]});
+    if let Some(format) = m.get("id_map_format") {
+        entry["id_map_format"] = format.clone();
+    }
+    entry
 }
 
 fn tombstone(
     previous: &Path,
     generations: &mut [Value],
     changed: &HashSet<String>,
+    added: &HashSet<String>,
 ) -> Result<bool> {
     let mut removed = HashSet::new();
+    let mut collision = false;
     for g in generations {
         let mut deleted: HashSet<u32> = serde_json::from_value(g["tombstones"].clone())?;
         let map = previous
             .join(g["path"].as_str().unwrap())
             .join("docs/id-map.jsonl.gz");
         let mut count = 0;
+        let compact = g["id_map_format"] == crate::docs::ORDINAL_MAP;
+        ensure!(
+            compact || g["id_map_format"].is_null(),
+            "unknown ID map format"
+        );
         scan(&map, |index, pair| {
-            let id = pair[0].as_str().context("invalid id map")?;
-            ensure!(pair[1] == index, "invalid local document number");
+            let id = if compact {
+                pair.as_str().context("invalid ordinal ID map")?
+            } else {
+                ensure!(pair[1] == index, "invalid local document number");
+                pair[0].as_str().context("invalid id map")?
+            };
+            // A new ID may collide with an unchanged block omitted from the join.
+            if !deleted.contains(&index) && added.contains(id) {
+                collision = true;
+            }
             if !deleted.contains(&index) && changed.contains(id) {
                 ensure!(removed.insert(id.to_owned()), "duplicate live id");
                 deleted.insert(index);
@@ -175,7 +189,7 @@ fn tombstone(
         list.sort_unstable();
         g["tombstones"] = json!(list);
     }
-    Ok(removed.len() == changed.len())
+    Ok(!collision && removed.len() == changed.len())
 }
 
 fn link(source: &Path, target: &Path) -> Result<()> {
@@ -327,6 +341,9 @@ fn base_ready(
         let full = read(&full)?;
         let min = read(&min)?;
         if full["total"] != g["total"]
+            || full["id_map_format"] != min["id_map_format"]
+            || min["id_map_format"] != g["id_map_format"]
+            || (!g["id_map_format"].is_null() && g["id_map_format"] != crate::docs::ORDINAL_MAP)
             || full["built_at"] != min["built_at"]
             || !full["object_store"]["pack_table"].is_object()
         {
@@ -418,7 +435,9 @@ pub fn update(
         || diff.deleted as f64 / documents > max_deleted
         || (total >= 1000
             && (diff.replaced.len() + removed) * 4 > total + removed + diff.rows.len());
-    if excessive || (!diff.replaced.is_empty() && !tombstone(previous, &mut gens, &diff.replaced)?)
+    if excessive
+        || ((!diff.replaced.is_empty() || !diff.added.is_empty())
+            && !tombstone(previous, &mut gens, &diff.replaced, &diff.added)?)
     {
         drop(tmp);
         return fallback();

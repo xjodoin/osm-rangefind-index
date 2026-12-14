@@ -4,6 +4,7 @@ mod capsules;
 mod docs;
 mod generations;
 mod geo;
+mod geodelta;
 mod page_compression;
 pub use generations::{regroup, update};
 use sha2::{Digest, Sha256};
@@ -45,14 +46,18 @@ fn scan(path: &Path, mut visitor: impl FnMut(u32, Value) -> Result<()>) -> Resul
     })
 }
 
-fn scan_bytes(path: &Path, mut visitor: impl FnMut(u32, &[u8]) -> Result<()>) -> Result<()> {
+fn open_stream(path: &Path) -> Result<BufReader<Box<dyn Read>>> {
     let mut reader = BufReader::with_capacity(256 * 1024, File::open(path)?);
     let input: Box<dyn Read> = if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
         Box::new(flate2::bufread::MultiGzDecoder::new(reader))
     } else {
         Box::new(reader)
     };
-    let mut stream = BufReader::with_capacity(256 * 1024, input);
+    Ok(BufReader::with_capacity(256 * 1024, input))
+}
+
+fn scan_bytes(path: &Path, mut visitor: impl FnMut(u32, &[u8]) -> Result<()>) -> Result<()> {
+    let mut stream = open_stream(path)?;
     let mut line = vec![];
     let mut index = 0;
     loop {
@@ -102,6 +107,7 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
     let mut postings = runs::Runs::new(stage.path().join("terms"))?;
     let mut authority = runs::Runs::new(stage.path().join("authority"))?;
     let mut docs = docs::Docs::new(output, config)?;
+    let keep_aliases = docs::adaptive(config);
     let mut columns = docs::Columns::new(output, stage.path())?;
     let mut filters = filters::Filters::new();
     let mut points = geo::Points::default();
@@ -116,7 +122,12 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
             .with_context(|| format!("invalid place {} in {}", index + 1, input.display()))?;
         let terms = analysis::Terms::new(&doc);
         measure.add(&doc, &terms);
-        let display = docs::payload(&doc, index)?;
+        let mut display = docs::payload(&doc, index)?;
+        if keep_aliases {
+            if let Some(aliases) = doc.get("aliases").filter(|v| !v.is_null()) {
+                display["aliases"] = aliases.clone();
+            }
+        }
         docs.add(&display, index)?;
         if initial.len() < 10 {
             initial.push(display);
@@ -154,6 +165,9 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         "rankPrior":{"field":"prominence","boost":0.45,"overfetch":4},
         "analysis":rangefind::analysis::default_analysis_profile(),
         "search":{"postingOrder":"doc-id","typo":{"mode":"main-index","trigger":"zero-or-weak","maxEdits":2,"maxTokenCandidates":8,"maxQueryPlans":5,"maxCorrectedSearches":3,"maxShardLookups":12}}});
+    if docs::adaptive(config) {
+        manifest["id_map_format"] = json!(docs::ORDINAL_MAP);
+    }
     if docs::grouped(config) {
         manifest["features"]["docPages"] = json!(true);
         manifest["features"]["denseDocPointers"] = json!(false);

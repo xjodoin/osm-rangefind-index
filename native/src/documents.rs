@@ -139,11 +139,18 @@ fn names(tags: &Tags) -> (String, Vec<String>) {
         }
     }
     let mut seen = HashSet::from([identity(&name), String::new()]);
+    // Major localities often have more than 24 translations. Keep the
+    // existing priority order and a small cap on ordinary POIs.
+    let limit = if tags.contains_key("place") || field(tags, "boundary") == "administrative" {
+        96
+    } else {
+        24
+    };
     let aliases = all
         .into_iter()
         .map(|v| v.3)
         .filter(|s| seen.insert(identity(s)))
-        .take(24)
+        .take(limit)
         .collect();
     (name, aliases)
 }
@@ -486,4 +493,32 @@ pub fn ranges(
         out.push(doc)
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translations_beyond_first_24_remain_searchable_for_places() {
+        let mut tags = Tags::from([
+            ("name".into(), "München".into()),
+            ("name:zh-Hant".into(), "慕尼黑".into()),
+            ("name:pronunciation".into(), "ignored".into()),
+        ]);
+        for (i, lang) in
+            "ar az be bg bn ca cs cy da de el en eo es et eu fa fi fr gl he hi hr hu id it ja ko ms"
+                .split_whitespace()
+                .enumerate()
+        {
+            tags.insert(format!("name:{lang}"), format!("translation {i}"));
+        }
+        assert_eq!(names(&tags).1.len(), 24);
+        tags.insert("place".into(), "city".into());
+        let (name, aliases) = names(&tags);
+        assert_eq!(name, "München");
+        assert_eq!(aliases.len(), 30);
+        assert!(aliases.iter().any(|a| a == "慕尼黑"));
+        assert!(!aliases.iter().any(|a| a == "ignored"));
+    }
 }

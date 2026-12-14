@@ -21,6 +21,9 @@ fn main() -> Result<()> {
     if let Some(size) = args.next().or_else(|| env::var_os("RF_DOC_PAGE_SIZE")) {
         config["docPageSize"] = json!(size.to_string_lossy().parse::<usize>()?);
     }
+    if let Ok(mode) = env::var("RF_ADAPTIVE_DOC_PAGES") {
+        config["adaptiveDocPages"] = json!(mode.parse::<bool>()?);
+    }
     let manifest = rf_search::build(&input, &output, &config)?;
     println!(
         "{} documents, {} terms, {} postings",
