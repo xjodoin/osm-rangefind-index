@@ -38,3 +38,36 @@ longitude in Albania, preserving other lines byte for byte. This changed
 peak RSS 44.7 → 25.0 MB. Generation entries and pack bytes matched.
 Both inputs still require decompression and hashing. Large changes can
 still trigger a full build.
+
+## Mixed pages and previews
+
+Compared with `7dbf98f`, using Rangefind `524ee46`. Each entry is the
+mean bytes for 20 scattered hits over 100 cold batches including pointers.
+Full hydration preserved all 260,693 IDs across these three inputs.
+
+| Input | Previous full | New preview | New full |
+|---|---:|---:|---:|
+| Andorra | 54,029 | 45,617 | 81,294 |
+| Albania | 34,625 | 25,020 | 49,936 |
+
+For contiguous hits the same three measurements were 3,252 / 1,742 / 4,239
+and 2,851 / 1,750 / 4,101 bytes. The standalone Arkansas civic sample
+changed from 47,816 to 47,812 bytes for scattered previews. These are
+payloads, not latency measurements. The map benefits when a user opens
+only a few results. Fetching every detail can require more bytes.
+
+Concatenating the Andorra and Arkansas inputs gave 113,476 rows. Set
+`RF_ADAPTIVE_DOC_PAGES=true` for both builds and add
+`RF_MIXED_DOC_PAGES=true RF_OSM_DOCS=13476` for the second build.
+The page sizes changed from 16 to 16/32. Shard bytes including the local
+map fell from 13,850,900 to 12,698,014. Median wall time over three pairs
+went from 2.46 to 2.54 seconds. Scattered civic reads in the combined shard
+rose from 31,578 to 45,461 bytes. Separate compressed field dictionaries
+increased size in the samples, so the writer retains per-page compression.
+The `field_dict_probe` example measures that alternative.
+
+The two place inputs had 160,827 private suggestion rows. Gzipped binary
+storage used 256,449 and 2,489,471 bytes, down from 298,368 and 2,938,808
+for JSONL, with identical decoded rows. Retaining the three ordinal ID
+maps locally avoids 1,517,712 bytes of new uploads across the samples.
+Existing objects are unaffected.

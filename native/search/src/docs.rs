@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const CHUNK: usize = 2048;
@@ -93,6 +93,9 @@ fn supported(size: &Value) -> bool {
 pub(crate) fn adaptive(config: &Value) -> bool {
     grouped(config) && config["adaptiveDocPages"] == true
 }
+fn mixed(config: &Value) -> bool {
+    adaptive(config) && config["mixedDocPages"] == true
+}
 pub fn grouped(config: &Value) -> bool {
     // Spatial capsules re-read individual display members in KD order.
     supported(&config["docPageSize"]) && config["overrides"]["geoCapsules"] != true
@@ -116,6 +119,19 @@ pub(crate) fn reusable(dir: &Path, docs: &Value, grouped: bool, remote: bool) ->
         }
         ("docs/packs", &docs["pointers"])
     };
+    if let Some(extras) = docs.get("extras") {
+        if !grouped
+            || extras["encoding"] != "rfdocpagecols-v1"
+            || extras["packs_path"] != "docs/extra-packs/"
+            || !pointers_available(dir, "docs/extra-packs", &extras["pointers"], remote)
+        {
+            return false;
+        }
+    }
+    pointers_available(dir, folder, pointers, remote)
+}
+
+fn pointers_available(dir: &Path, folder: &str, pointers: &Value, remote: bool) -> bool {
     let Some(file) = pointers["file"].as_str() else {
         return false;
     };
@@ -131,7 +147,7 @@ pub(crate) fn reusable(dir: &Path, docs: &Value, grouped: bool, remote: bool) ->
                 })))
 }
 
-// Each shard or generation must advertise a single page size. Keep only
+// Each contiguous segment advertises a single page size. Keep only
 // the first sixteen groups of eight encoded rows and probe their compressed
 // lengths, preserving column boundaries. This needs no second corpus scan.
 type Columns8 = Vec<Vec<u8>>;
@@ -201,7 +217,17 @@ impl Sample {
     }
 }
 
+// Two independent RFPC streams. Primary pages store the zero-based
+// extra ordinal as a normal numeric column and null where it is absent.
+// The secondary stream only encodes rows with a non-null optional field.
+const TAIL_SIZE: usize = 32;
+const EXTRA_FIELDS: [&str; 2] = ["details", "geometry"];
+const EXTRA_ORDINAL: &str = "_extra";
 struct Pages {
+    // A partial page may occur immediately before the civic address tail.
+    // The second segment begins at a new pointer in the same table.
+    prefix: Option<(u32, usize)>,
+    cap: usize,
     sample: Option<Sample>,
     size: usize,
     fields: Vec<&'static str>,
@@ -210,29 +236,52 @@ struct Pages {
     pool: Pool,
 }
 impl Pages {
-    fn new(config: &Value) -> Result<Self> {
-        let fields: Vec<_> = ["id", "title"]
-            .into_iter()
-            .chain(DISPLAY.iter().copied())
-            .chain(adaptive(config).then_some("aliases"))
-            .collect();
+    fn new(config: &Value, extras: bool) -> Result<Self> {
+        let split = mixed(config);
+        let fields: Vec<_> = if extras {
+            EXTRA_FIELDS.to_vec()
+        } else {
+            ["id", "title"]
+                .into_iter()
+                .chain(
+                    DISPLAY
+                        .iter()
+                        .copied()
+                        .filter(|key| !split || !EXTRA_FIELDS.contains(key)),
+                )
+                .chain(adaptive(config).then_some("aliases"))
+                .chain(split.then_some(EXTRA_ORDINAL))
+                .collect()
+        };
         let available = std::thread::available_parallelism().map_or(1, usize::from);
         let workers = config["docPageWorkers"]
             .as_u64()
             .filter(|&n| n > 0)
             .map_or(available.saturating_sub(1).clamp(1, 4), |n| n as usize);
+        let has_boundary = split && config["osmDocs"].as_u64().is_some();
+        let civic = has_boundary && config["osmDocs"] == 0;
         Ok(Self {
-            sample: adaptive(config).then(|| Sample::new(config)),
-            size: config["docPageSize"].as_u64().unwrap() as usize,
+            prefix: None,
+            cap: if has_boundary { 16 } else { 32 },
+            sample: (adaptive(config) && !extras && !civic).then(|| Sample::new(config)),
+            size: if civic || extras {
+                TAIL_SIZE
+            } else {
+                config["docPageSize"].as_u64().unwrap() as usize
+            },
             columns: vec![vec![]; fields.len()],
             fields,
             count: 0,
-            pool: Pool::new(workers)?,
+            pool: Pool::new(if extras { 1 } else { workers })?,
         })
     }
-    fn add(&mut self, row: &Value) -> Result<Option<Batch>> {
+    fn add(&mut self, row: &Value, extra: Option<u32>) -> Result<Option<Batch>> {
         for (column, &field) in self.columns.iter_mut().zip(&self.fields) {
-            crate::capsules::value(column, &row[field])?;
+            if field == EXTRA_ORDINAL {
+                crate::capsules::value(column, &Value::from(extra))?;
+            } else {
+                crate::capsules::value(column, &row[field])?;
+            }
         }
         self.count += 1;
         if let Some(sample) = &mut self.sample {
@@ -259,7 +308,7 @@ impl Pages {
         let Some(sample) = self.sample.take() else {
             return Ok(None);
         };
-        self.size = sample.size();
+        self.size = sample.size().min(self.cap);
         let mut ready = Vec::new();
         for group in sample.groups.chunks(self.size / MIN_PAGE) {
             if let Some(batch) = self.pool.push(Sample::page(group))? {
@@ -283,21 +332,17 @@ impl Pages {
     }
 }
 pub struct Docs {
-    compact_ids: bool,
-    pages: Option<Pages>,
-    rows: Packs,
     ids: GzEncoder<BufWriter<File>>,
-    pointers: BufWriter<File>,
-    maxima: [usize; 4],
+    compact_ids: bool,
+    main: Store,
+    sidecar: Option<Store>,
+    extra_count: u32,
+    extra_dir: Option<PathBuf>,
+    boundary: Option<u32>,
 }
 impl Docs {
     pub fn new(dir: &Path, config: &Value) -> Result<Self> {
-        let pages = grouped(config).then(|| Pages::new(config)).transpose()?;
-        let rows = Packs::new(dir.join(if pages.is_some() {
-            "docs/page-packs"
-        } else {
-            "docs/packs"
-        }))?;
+        let main = Store::new(dir, config, false)?;
         let compact_ids = adaptive(config);
         let ids = GzEncoder::new(
             BufWriter::new(File::create(dir.join("docs/id-map.jsonl.gz"))?),
@@ -307,14 +352,18 @@ impl Docs {
                 Compression::fast()
             },
         );
-        let pointers = BufWriter::new(File::create(dir.join("_build/pointers"))?);
+        let boundary = config["osmDocs"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0 && mixed(config));
         Ok(Self {
-            compact_ids,
-            pages,
-            rows,
             ids,
-            pointers,
-            maxima: [0; 4],
+            compact_ids,
+            main,
+            boundary,
+            sidecar: None,
+            extra_count: 0,
+            extra_dir: mixed(config).then(|| dir.to_owned()),
         })
     }
     pub fn add(&mut self, doc: &Value, index: u32) -> Result<()> {
@@ -324,14 +373,95 @@ impl Docs {
             serde_json::to_writer(&mut self.ids, &(&doc["id"], index))?;
         }
         self.ids.write_all(b"\n")?;
+        if self.boundary == Some(index) {
+            self.main.start_civic(index)?;
+        }
+        let mut ordinal = None;
+        if let Some(dir) = &self.extra_dir {
+            if EXTRA_FIELDS.iter().any(|&field| !doc[field].is_null()) {
+                let sidecar = match &mut self.sidecar {
+                    Some(store) => store,
+                    slot @ None => slot.insert(Store::new(dir, &Value::Null, true)?),
+                };
+                sidecar.add(doc, None)?;
+                ordinal = Some(self.extra_count);
+                self.extra_count += 1;
+            }
+        }
+        self.main.add(doc, ordinal)
+    }
+    pub fn finish(self, dir: &Path, total: u32) -> Result<Value> {
+        self.ids.finish()?.flush()?;
+        let mut docs = self.main.finish(dir, total)?;
+        if let Some(extras) = self.sidecar {
+            let mut pages = extras.finish(dir, self.extra_count)?["pages"].take();
+            pages["packs_path"] = json!("docs/extra-packs/");
+            pages["total"] = json!(self.extra_count);
+            docs["extras"] = pages;
+        }
+        Ok(docs)
+    }
+}
+
+struct Store {
+    pages: Option<Pages>,
+    rows: Packs,
+    pointers: BufWriter<File>,
+    maxima: [usize; 4],
+    extras: bool,
+    count: usize,
+}
+impl Store {
+    fn scratch(dir: &Path, extras: bool) -> PathBuf {
+        dir.join(if extras {
+            "_build/extra-pointers"
+        } else {
+            "_build/pointers"
+        })
+    }
+    fn new(dir: &Path, config: &Value, extras: bool) -> Result<Self> {
+        let pages = (extras || grouped(config))
+            .then(|| Pages::new(config, extras))
+            .transpose()?;
+        let rows = Packs::new(dir.join(if extras {
+            "docs/extra-packs"
+        } else if pages.is_some() {
+            "docs/page-packs"
+        } else {
+            "docs/packs"
+        }))?;
+        let pointers = BufWriter::new(File::create(Self::scratch(dir, extras))?);
+        Ok(Self {
+            pages,
+            rows,
+            pointers,
+            maxima: [0; 4],
+            extras,
+            count: 0,
+        })
+    }
+    fn start_civic(&mut self, index: u32) -> Result<()> {
+        let mut pages = self.pages.take().context("missing OSM segment")?;
+        if let Some(batch) = pages.resolve()? {
+            self.store_pages(batch)?;
+        }
+        if let Some(batch) = pages.flush()? {
+            self.store_pages(batch)?;
+        }
+        pages.prefix = Some((index, pages.size));
+        pages.size = TAIL_SIZE;
+        self.pages = Some(pages);
+        Ok(())
+    }
+    fn add(&mut self, doc: &Value, extra: Option<u32>) -> Result<()> {
         if let Some(pages) = self.pages.as_mut() {
-            if let Some(batch) = pages.add(doc)? {
+            if let Some(batch) = pages.add(doc, extra)? {
                 self.store_pages(batch)?;
             }
             Ok(())
         } else {
-            let p = self.rows.append_doc(&serde_json::to_vec(doc)?)?;
-            self.pointer(p)
+            let ptr = self.rows.append_doc(&serde_json::to_vec(doc)?)?;
+            self.pointer(ptr)
         }
     }
     fn store_pages(&mut self, batch: Batch) -> Result<()> {
@@ -352,6 +482,7 @@ impl Docs {
         }
         raw[14..].copy_from_slice(&p.hash);
         self.pointers.write_all(&raw)?;
+        self.count += 1;
         Ok(())
     }
     pub fn finish(mut self, dir: &Path, total: u32) -> Result<Value> {
@@ -361,7 +492,9 @@ impl Docs {
                 self.store_pages(batch)?;
             }
         }
-        let page_size = pages.as_ref().map_or(1, |p| p.size);
+        let prefix = pages.as_ref().and_then(|p| p.prefix);
+        let page_size =
+            prefix.map_or_else(|| pages.as_ref().map_or(1, |p| p.size), |(_, size)| size);
         let (fields, total, magic, folder, format, order) = if let Some(mut pages) = pages {
             if let Some(batch) = pages.flush()? {
                 self.store_pages(batch)?;
@@ -371,9 +504,17 @@ impl Docs {
             }
             (
                 Some(pages.fields),
-                total.div_ceil(page_size as u32),
+                if let Some((boundary, size)) = prefix {
+                    boundary.div_ceil(size as u32) + (total - boundary).div_ceil(TAIL_SIZE as u32)
+                } else {
+                    total.div_ceil(page_size as u32)
+                },
                 b"RFPG",
-                "docs/pages",
+                if self.extras {
+                    "docs/extra-pages"
+                } else {
+                    "docs/pages"
+                },
                 "rfdocpageptr-v1",
                 "doc-id-page",
             )
@@ -387,8 +528,8 @@ impl Docs {
                 "doc-id",
             )
         };
+        anyhow::ensure!(total as usize == self.count, "page pointer count mismatch");
         let table = self.rows.finish()?;
-        self.ids.finish()?.flush()?;
         self.pointers.flush()?;
         drop(self.pointers);
         let mut header = magic.to_vec();
@@ -404,7 +545,7 @@ impl Docs {
         let tmp = parent.join(".writing");
         let mut file = File::create(&tmp)?;
         file.write_all(&header)?;
-        let path = dir.join("_build/pointers");
+        let path = Self::scratch(dir, self.extras);
         let mut input = File::open(&path)?;
         let mut sha = Sha256::new();
         sha.update(&header);
@@ -445,6 +586,12 @@ impl Docs {
                 "storage":"range-pack-v1","format":"rfdocpage-v1","encoding":"rfdocpagecols-v1","compression":"gzip-member",
                 "fields":fields,"page_size":page_size,"max_overfetch_docs":16,"pointers":pointers,"packs":table.len()
             });
+            if let Some((start, size)) = prefix {
+                docs["pages"]["segments"] = json!([
+                    {"start":0,"page_start":0,"page_size":size},
+                    {"start":start,"page_start":start.div_ceil(size as u32),"page_size":TAIL_SIZE}
+                ]);
+            }
         } else {
             docs["pointers"] = pointers;
         }

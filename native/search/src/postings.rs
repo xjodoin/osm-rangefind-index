@@ -260,12 +260,9 @@ pub fn terms(
     Ok(())
 }
 
-pub fn authority(dir: &Path, runs: Runs, manifest: &mut Value) -> Result<()> {
+pub fn authority(dir: &Path, runs: Runs, manifest: &mut Value, compact: bool) -> Result<()> {
     let mut buckets = Buckets::new(dir, true)?;
-    let mut sidecar = GzEncoder::new(
-        BufWriter::new(File::create(dir.join("_build/suggest.jsonl.gz"))?),
-        Compression::fast(),
-    );
+    let mut sidecar = crate::sidecar::Writer::create(&dir.join("_build"), compact)?;
     let mut current = String::new();
     let mut best = vec![];
     let mut count = 0;
@@ -275,20 +272,16 @@ pub fn authority(dir: &Path, runs: Runs, manifest: &mut Value) -> Result<()> {
             return Ok(());
         }
         if key.starts_with("s|") {
-            serde_json::to_writer(
-                &mut sidecar,
-                &(
-                    &key,
-                    if best[0].1 == 0 {
-                        n
-                    } else {
-                        best[0].1 as usize
-                    },
-                    n,
-                    best[0].0 + 1,
-                ),
+            sidecar.push(
+                &key,
+                if best[0].1 == 0 {
+                    n as u64
+                } else {
+                    u64::from(best[0].1)
+                },
+                n as u64,
+                u64::from(best[0].0) + 1,
             )?;
-            sidecar.write_all(b"\n")?;
             suggestions += 1;
             rows += n;
         }
@@ -312,7 +305,7 @@ pub fn authority(dir: &Path, runs: Runs, manifest: &mut Value) -> Result<()> {
         Ok(())
     })?;
     emit(current, count, &best)?;
-    sidecar.finish()?.flush()?;
+    sidecar.finish()?;
     buckets.flush()?;
     let mut lexicon = b"RFLX".to_vec();
     lexicon.seq(&[1, 1, buckets.lexicon_shards]);

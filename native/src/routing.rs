@@ -1,18 +1,16 @@
 //! Streaming federation. The largest heap contains one head per regional
 //! sidecar. Compare in UTF-16 order to match Rangefind's browser reader.
 use anyhow::{ensure, Context, Result};
-use flate2::read::MultiGzDecoder;
 use rf_search::binary::{object, Directory, Encode, Packs};
+use rf_search::sidecar::Rows as Source;
 use serde_json::{json, Value};
+use std::fs::File;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BinaryHeap},
-    fs::File,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
 };
 
-type Source = std::io::Lines<BufReader<MultiGzDecoder<BufReader<File>>>>;
 #[derive(Eq, PartialEq)]
 struct Head {
     key: String,
@@ -33,8 +31,7 @@ impl PartialOrd for Head {
     }
 }
 fn advance(source: usize, input: &mut Source, heap: &mut BinaryHeap<Head>) -> Result<()> {
-    if let Some(line) = input.next() {
-        let row: Value = serde_json::from_str(&line?)?;
+    if let Some(row) = input.advance()? {
         let key = row
             .as_str()
             .or_else(|| row[0].as_str())
@@ -52,11 +49,7 @@ fn merge(
     let mut sources = Vec::new();
     let mut heap = BinaryHeap::new();
     for (i, path) in paths.iter().enumerate() {
-        let path = path.join("_build").join(file);
-        let mut stream = BufReader::new(MultiGzDecoder::new(BufReader::new(
-            File::open(&path).with_context(|| path.display().to_string())?,
-        )))
-        .lines();
+        let mut stream = Source::open(&path.join("_build"), file)?;
         advance(i, &mut stream, &mut heap)?;
         sources.push(stream);
     }

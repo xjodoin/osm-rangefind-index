@@ -5,6 +5,23 @@ use super::*;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 
 impl Input {
+    pub(super) fn checksum(&self, client: &Client, url: &str) -> Result<String> {
+        let mut checksum = String::new();
+        client
+            .get(format!("{url}.md5"))
+            .timeout(Duration::from_secs(45))
+            .send()?
+            .error_for_status()?
+            .take(512)
+            .read_to_string(&mut checksum)?;
+        let expected = checksum.split_whitespace().next().unwrap_or("");
+        ensure!(
+            expected.len() == 32 && expected.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid PBF checksum"
+        );
+        Ok(expected.to_owned())
+    }
+
     pub(super) fn resume_path(&self) -> PathBuf {
         self.path.with_extension("resume")
     }
@@ -31,19 +48,7 @@ impl Input {
         if start == 0 || start >= self.size {
             return Ok(false);
         }
-        let mut checksum = String::new();
-        client
-            .get(format!("{url}.md5"))
-            .timeout(Duration::from_secs(45))
-            .send()?
-            .error_for_status()?
-            .take(512)
-            .read_to_string(&mut checksum)?;
-        let expected = checksum.split_whitespace().next().unwrap_or("");
-        ensure!(
-            expected.len() == 32 && expected.bytes().all(|c| c.is_ascii_hexdigit()),
-            "invalid PBF checksum"
-        );
+        let expected = self.checksum(client, url)?;
         check()?;
         let mut response = client
             .get(url)

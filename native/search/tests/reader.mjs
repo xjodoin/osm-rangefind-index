@@ -30,6 +30,7 @@ for (const dir of process.argv.slice(2)) await checkGc(dir);
 const requestedSize = Number(process.env.RF_DOC_PAGE_SIZE);
 const grouped = [8, 16, 32].includes(requestedSize);
 const adaptive = grouped && process.env.RF_ADAPTIVE_DOC_PAGES === "true";
+const mixed = adaptive && process.env.RF_MIXED_DOC_PAGES === "true";
 const work = mkdtempSync(join(tmpdir(), "rf-native-reader-"));
 try {
   const input = join(work, "places.gz");
@@ -52,9 +53,15 @@ try {
   // filter. Include codes beyond the first 32 bits and a multivalued row.
   for (let i = 0; i < 40; i++) docs[i].details = { brand: "Brand " + i };
   docs[4096].details = { brand: ["Brand 39", "Brand 0"] };
+  if (mixed) {
+    for (const i of [0, 1002, 1003, 1004, 16501]) {
+      docs[i].geometry = { type: "Point", coordinates: [docs[i].lon, docs[i].lat] };
+    }
+  }
   writeFileSync(input, gzipSync(docs.map(row => JSON.stringify(row)).join("\n")));
   execFileSync("cargo", ["run", "--release", "--example", "build", "--", input, source, join(work, "stats"), "32", String(!grouped)],
-    { cwd: new URL("../", import.meta.url), stdio: "inherit" });
+    { cwd: new URL("../", import.meta.url), stdio: "inherit",
+      env: mixed ? { ...process.env, RF_OSM_DOCS: "1003" } : process.env });
   await checkGc(source);
   const manifest = JSON.parse(readFileSync(join(source, "manifest.min.json")));
   assert.equal(manifest.meta.region, "example");
@@ -69,7 +76,8 @@ try {
     } else {
       assert.equal(size, requestedSize);
     }
-    assert.equal(manifest.docs.pages.pointers.count, Math.ceil(docs.length / size));
+    const count = mixed ? Math.ceil(1003 / size) + Math.ceil((docs.length - 1003) / 32) : Math.ceil(docs.length / size);
+    assert.equal(manifest.docs.pages.pointers.count, count);
     assert.equal(manifest.docs.pointers, undefined);
   }
   const client = await createNodeSearch({ source });
@@ -77,6 +85,22 @@ try {
     assert.deepEqual(manifest.initial_results[0].aliases, docs[0].aliases);
     const [first] = await client.hydrateRows([[0, 0]], { preferDocPages: false });
     assert.deepEqual(first.aliases, docs[0].aliases);
+  }
+  if (mixed) {
+    const selected = [0, 39, 40, 1002, 1003, 1004, 4096, 16501, 0];
+    const rows = selected.map(i => [i, 0]);
+    const previews = await client.hydrateRows(rows, { preview: true });
+    const complete = await client.hydrateRows(rows);
+    for (const [i, index] of selected.entries()) {
+      assert.equal(complete[i].id, docs[index].id);
+      assert.equal(previews[i].id, docs[index].id);
+      assert.equal(previews[i].geometry, undefined);
+      assert.equal(previews[i].details, undefined);
+      assert.equal(Boolean(previews[i].detailsPending), Boolean(docs[index].geometry || docs[index].details));
+      assert.deepEqual(complete[i].geometry, docs[index].geometry);
+      assert.deepEqual(complete[i].details, docs[index].details);
+      assert.ok(!("_extra" in previews[i]) && !("_extra" in complete[i]));
+    }
   }
   const branded = await client.search({ q: "demo", filters: { facets: { brand: ["Brand 39"] } }, size: 10 });
   assert.deepEqual(branded.results.map(row => row.index).sort((a, b) => a - b), [39, 4096]);

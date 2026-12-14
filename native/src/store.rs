@@ -153,12 +153,22 @@ impl Store {
         self.put(path, data, PutMode::Overwrite)
     }
     // One paginated listing per prefix avoids a HEAD for every pack.
-    pub fn sizes(&self, prefix: &str) -> Result<std::collections::HashMap<String, u64>> {
+    fn sizes(&self, prefix: &str) -> Result<std::collections::HashMap<String, u64>> {
+        Ok(self
+            .inventory(prefix)?
+            .into_iter()
+            .map(|(k, (n, _))| (k, n))
+            .collect())
+    }
+    pub(crate) fn inventory(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, (u64, Option<String>)>> {
         let parent = self.key(prefix)?;
         let stem = format!("{parent}/");
         self.rt.block_on(async {
             let mut items = self.backend.list(Some(&parent));
-            let mut sizes = std::collections::HashMap::new();
+            let mut sizes = std::collections::BTreeMap::new();
             while let Some(item) = items.try_next().await? {
                 crate::running()?;
                 let key = item
@@ -166,7 +176,7 @@ impl Store {
                     .as_ref()
                     .strip_prefix(&stem)
                     .context("prefix mismatch")?;
-                sizes.insert(key.to_owned(), item.size);
+                sizes.insert(key.to_owned(), (item.size, item.e_tag));
             }
             Ok(sizes)
         })
@@ -230,6 +240,19 @@ impl Store {
                 .to_str()
                 .context("invalid output name")?
                 .replace('\\', "/");
+            if mode == Tree::SearchMetadata && relative.ends_with("docs/id-map.jsonl.gz") {
+                // Only the native builder uses these local update maps. Keep
+                // publishing legacy maps when referenced by legacy manifests.
+                let base = relative.strip_suffix("docs/id-map.jsonl.gz").unwrap();
+                let file = if base.is_empty() && dir.join("manifest.gen0000.min.json").exists() {
+                    dir.join("manifest.gen0000.min.json")
+                } else {
+                    dir.join(base).join("manifest.min.json")
+                };
+                if crate::read(&file)?["local_id_map"] == true {
+                    continue;
+                }
+            }
             if mode != Tree::All {
                 // Only immutable packs may coexist with a still-live older
                 // manifest. The ID maps and generation manifests can change.
@@ -261,7 +284,7 @@ impl Store {
         }
         // An unchanged generational delta may reuse every remote pack.
         ensure!(
-            mode == Tree::SearchPacks || !files.is_empty(),
+            mode != Tree::All || !files.is_empty(),
             "no content in {}",
             dir.display()
         );

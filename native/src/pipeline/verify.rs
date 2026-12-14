@@ -52,12 +52,14 @@ fn inventory(
     manifest: &str,
     files: &mut HashSet<String>,
     roots: &mut Vec<(String, String, Value)>,
+    manifests: &mut Vec<String>,
 ) -> Result<()> {
     let base = manifest
         .rsplit_once('/')
         .map_or("", |(d, _)| &manifest[..=d.len()]);
     let compact = read(&dir.join(manifest))?;
     let m = read(&dir.join(manifest.replace(".min.json", ".json")))?;
+    manifests.extend([digest(&compact), digest(&m)]);
     ensure!(
         m["total"] == compact["total"]
             && m["built_at"] == compact["built_at"]
@@ -81,12 +83,15 @@ fn inventory(
                     && path.ends_with(".min.json"),
                 "invalid generation path"
             );
-            inventory(dir, path, files, roots)?;
+            inventory(dir, path, files, roots, manifests)?;
         }
         return Ok(());
     }
     let table = &m["object_store"]["pack_table"];
     for &(group, folder) in rf_search::PACK_GROUPS {
+        if group == "docExtras" && table[group].is_null() && m["docs"]["extras"].is_null() {
+            continue;
+        }
         let entries = table[group]
             .as_array()
             .context("incomplete search pack table")?;
@@ -256,13 +261,41 @@ pub(crate) fn inspect(
     );
     let mut files = HashSet::new();
     let mut roots = vec![];
-    inventory(dir, "manifest.min.json", &mut files, &mut roots)?;
-    let sizes = store.sizes(prefix)?;
+    let mut manifests = vec![];
+    inventory(
+        dir,
+        "manifest.min.json",
+        &mut files,
+        &mut roots,
+        &mut manifests,
+    )?;
+    let inventory = store.inventory(prefix)?;
+    // A listing is still mandatory. Bind the proof to the reader revision,
+    // every local generation and the complete remote binary inventory.
+    // Unversioned stores and explicit audits always exercise the reader.
+    let proof_path = dir.join("_build/verified.json");
+    let proof = if repair {
+        verification_key(prefix, identity, &manifests, &inventory)
+    } else {
+        None
+    };
+    if let Some(key) = &proof {
+        if read(&proof_path).is_ok_and(|saved| {
+            saved["key"] == *key
+                && saved["at"].as_i64().is_some_and(|ts| {
+                    (0..86400).contains(&chrono::Utc::now().timestamp().saturating_sub(ts))
+                })
+        }) {
+            eprintln!("[{}] reused verified inventory {prefix}", now());
+            return Ok(true);
+        }
+    }
+    let repaired = std::cell::Cell::new(false);
     let present = |path: &str| -> Result<bool> {
         let key = format!("{prefix}/{path}");
         let object = store.key(&key)?;
         let local = dir.join(path);
-        let size = sizes.get(path).copied().unwrap_or(0);
+        let size = inventory.get(path).map_or(0, |r| r.0);
         if !local.is_file() {
             return Ok(size > 0);
         }
@@ -272,6 +305,7 @@ pub(crate) fn inspect(
             if !repair {
                 return Ok(false);
             }
+            repaired.set(true);
             store.send(&key, fs::read(local)?)?;
             ensure!(
                 store.rt.block_on(store.backend.head(&object))?.size == expected,
@@ -307,10 +341,68 @@ pub(crate) fn inspect(
         }
     }
     query(store, dir, prefix).with_context(|| format!("probing {prefix}"))?;
+    if let Some(key) = proof.filter(|_| !repaired.get()) {
+        save(
+            &proof_path,
+            &json!({"key":key,"at":chrono::Utc::now().timestamp()}),
+        )?;
+    }
     eprintln!(
         "[{}] verified {prefix}: {} search objects",
         now(),
         files.len()
     );
     Ok(true)
+}
+
+// Non-payload keys (canonical manifests and legacy ID maps) change as a
+// result of publication itself and are checked separately by the publisher.
+fn verification_key(
+    prefix: &str,
+    identity: &Value,
+    manifests: &[String],
+    inventory: &std::collections::BTreeMap<String, (u64, Option<String>)>,
+) -> Option<String> {
+    let mut h = Sha256::new();
+    // Invalidate cached checks on a new pinned reader or probe implementation.
+    h.update(include_bytes!("../../Cargo.toml"));
+    h.update(include_bytes!("verify.rs"));
+    h.update(serde_json::to_vec(&("probe-v2", prefix, identity, manifests)).ok()?);
+    let mut count = 0;
+    for (name, (size, etag)) in inventory {
+        if !name.ends_with(".bin") && !name.ends_with(".bin.gz") {
+            continue;
+        }
+        let tag = etag.as_deref().filter(|s| !s.is_empty())?;
+        if *size == 0 {
+            return None;
+        }
+        h.update(serde_json::to_vec(&(name, size, tag)).ok()?);
+        count += 1;
+    }
+    (count != 0).then(|| hex::encode(h.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proof_rejects_deletion_equal_length_overwrites_and_missing_tags() {
+        let mut entries = std::collections::BTreeMap::from([
+            ("facets/a.bin".into(), (7, Some("a".to_owned()))),
+            ("docs/b.bin.gz".into(), (9, Some("b".to_owned()))),
+        ]);
+        let key = |entries: &std::collections::BTreeMap<String, (u64, Option<String>)>,
+                   manifest: &str| {
+            verification_key("shards/x", &json!("id"), &[manifest.into()], entries)
+        };
+        let first = key(&entries, "one").unwrap();
+        assert_ne!(first, key(&entries, "two").unwrap());
+        entries.get_mut("facets/a.bin").unwrap().1 = Some("changed".into());
+        assert_ne!(first, key(&entries, "one").unwrap());
+        entries.get_mut("facets/a.bin").unwrap().1 = None;
+        assert!(key(&entries, "one").is_none());
+        entries.remove("facets/a.bin");
+        assert_ne!(first, key(&entries, "one").unwrap());
+    }
 }

@@ -1234,6 +1234,7 @@ dependencies = [
  "hex",
  "libc",
  "md-5",
+ "memchr",
  "object_store",
  "osmpbf",
  "rangefind",
@@ -1530,7 +1531,7 @@ dependencies = [
 [[package]]
 name = "rangefind"
 version = "0.6.2"
-source = "git+https://github.com/xjodoin/rangefind?rev=0b62a8c653b3236c6559dae710a36449d1be3bcb#0b62a8c653b3236c6559dae710a36449d1be3bcb"
+source = "git+https://github.com/xjodoin/rangefind?rev=524ee463d2cf195159f946329f134fba258884ff#524ee463d2cf195159f946329f134fba258884ff"
 dependencies = [
  "flate2",
  "serde_json",

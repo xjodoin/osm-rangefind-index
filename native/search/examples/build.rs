@@ -24,6 +24,12 @@ fn main() -> Result<()> {
     if let Ok(mode) = env::var("RF_ADAPTIVE_DOC_PAGES") {
         config["adaptiveDocPages"] = json!(mode.parse::<bool>()?);
     }
+    if let Ok(mode) = env::var("RF_MIXED_DOC_PAGES") {
+        config["mixedDocPages"] = json!(mode.parse::<bool>()?);
+    }
+    if let Ok(count) = env::var("RF_OSM_DOCS") {
+        config["osmDocs"] = json!(count.parse::<u32>()?);
+    }
     let manifest = rf_search::build(&input, &output, &config)?;
     println!(
         "{} documents, {} terms, {} postings",

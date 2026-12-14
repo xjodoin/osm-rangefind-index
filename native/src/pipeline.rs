@@ -3,6 +3,7 @@
 mod downloads;
 mod early;
 mod parallel;
+mod replication;
 mod resume;
 pub(crate) mod verify;
 use crate::{
@@ -132,6 +133,14 @@ fn stage(dest: &Path, build: impl FnOnce(&Path) -> Result<Value>) -> Result<Valu
     File::open(dest.parent().unwrap())?.sync_all()?;
     remove(&old)?;
     Ok(result)
+}
+fn attach_coverage(shard: &mut Value, manifest: &Value) {
+    // A delta inherits the base geo schema, which alone cannot bound new rows.
+    shard.as_object_mut().unwrap().remove("geo_coverage");
+    let boxes = &manifest["geo"]["fields"]["location"]["coverage"];
+    if manifest["generations"].is_null() && boxes.is_array() {
+        shard["geo_coverage"] = boxes.clone();
+    }
 }
 fn prune_shard(dir: &Path) -> Result<()> {
     for file in fs::read_dir(dir)? {
@@ -801,9 +810,13 @@ impl Workers<'_, '_> {
             && (published
                 || entry["cleaned"] != true
                 || (self.store.is_some() && entry["stagedFingerprint"] == identity))
-            && ["terms.jsonl.gz", "suggest.jsonl.gz", "types.json"]
-                .iter()
-                .all(|name| dest.join("_build").join(name).is_file());
+            && [
+                "terms.jsonl.gz",
+                rf_search::sidecar::name(&dest.join("_build")),
+                "types.json",
+            ]
+            .iter()
+            .all(|name| dest.join("_build").join(name).is_file());
         // A checkpoint proves what was uploaded at the time, not what still
         // exists. Check remote bases before carrying any packs into a delta.
         let reused = complete && entry["builtFingerprint"] == identity;
@@ -859,6 +872,8 @@ impl Workers<'_, '_> {
             let mut config = region.clone();
             config["docPageSize"] = json!(8);
             config["adaptiveDocPages"] = json!(true);
+            config["mixedDocPages"] = json!(true);
+            config["privateIdMap"] = json!(self.store.is_some());
             config["docs"] = entry["docs"].clone();
             config["osmDocs"] = entry["enrichment"]["osmDocs"].clone();
             if config["osmDocs"].is_null()
@@ -1022,6 +1037,7 @@ impl Job<'_> {
                 r["bbox"].clone()
             };
             let mut s = json!({"id":k,"path":format!("shards/{k}/"),"manifest":"manifest.min.json","total":n,"bbox":bbox,"features":{}});
+            attach_coverage(&mut s, &m);
             if r["groups"].is_array() {
                 s["groups"] = r["groups"].clone();
             }
@@ -1588,6 +1604,7 @@ pub fn run(args: &Options) -> Result<()> {
         .unwrap_or(if args.no_upload { 1. } else { 24. });
     ensure!(reserve.is_finite() && reserve >= 0., "invalid disk reserve");
     let reserve = (reserve * 1073741824.) as u64;
+    replication::prepare(&work, &config, reserve)?;
     room(&work, reserve, 0)?;
     let store = if args.no_upload {
         None
@@ -1801,6 +1818,31 @@ mod tests {
                 .is_none());
             let root = store.previous("manifest.min.json")?.bytes.unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&root)?["total"], 12);
+            for map in ["docs/id-map.jsonl.gz", "gen-0001/docs/id-map.jsonl.gz"] {
+                assert!(store
+                    .previous(&format!("shards/quebec/{map}"))?
+                    .bytes
+                    .is_none());
+            }
+            if n == 0 {
+                let m = read(&shard.join("manifest.min.json"))?;
+                assert_eq!(m["local_id_map"], true);
+                assert!(m["id_map"].is_null());
+                assert!(shard.join("_build/suggest.rfsg.gz").is_file());
+                let proof = shard.join("_build/verified.json");
+                let id = read(&shard.join("_build/identity.json"))?;
+                let mut saved = read(&proof)?;
+                saved["marker"] = json!("warm");
+                save(&proof, &saved)?;
+                assert!(verify::shard(store, &shard, "shards/quebec", &id)?);
+                assert_eq!(read(&proof)?, saved);
+                saved["at"] = json!(0);
+                save(&proof, &saved)?;
+                assert!(verify::inspect(store, &shard, "shards/quebec", &id, false)?);
+                assert_eq!(read(&proof)?, saved);
+                assert!(verify::shard(store, &shard, "shards/quebec", &id)?);
+                assert!(read(&proof)?["marker"].is_null());
+            }
             let audit = gc::run(
                 store,
                 "test",

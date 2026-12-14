@@ -2,9 +2,10 @@
 //! reader. A replaced document is tombstoned only in its live generation.
 //! Corpus fingerprints bind every update to the exact complete input it
 //! replaces. Previous manifests and packs are never changed in place.
+use crate::sidecar::{Rows, Writer};
 use crate::{build, metadata, scan, scan_bytes};
 use anyhow::{ensure, Context, Result};
-use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
+use flate2::{write::GzEncoder, Compression};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -139,6 +140,10 @@ fn generation(m: &Value, number: usize) -> Value {
         (path.clone(), format!("{path}manifest.min.json"))
     };
     let mut entry = json!({"path":path,"manifest":manifest,"total":m["total"],"field_stats":m["field_stats"],"id_map":"docs/id-map.jsonl.gz","tombstones":[]});
+    if m["local_id_map"] == true {
+        entry.as_object_mut().unwrap().remove("id_map");
+        entry["local_id_map"] = json!(true);
+    }
     if let Some(format) = m.get("id_map_format") {
         entry["id_map_format"] = format.clone();
     }
@@ -218,21 +223,6 @@ fn copy_objects(source: &Path, target: &Path, root: bool) -> Result<()> {
     Ok(())
 }
 
-type Rows = std::io::Lines<BufReader<MultiGzDecoder<BufReader<File>>>>;
-fn rows(dir: &Path, name: &str) -> Result<Rows> {
-    Ok(
-        BufReader::new(MultiGzDecoder::new(BufReader::new(File::open(
-            dir.join(name),
-        )?)))
-        .lines(),
-    )
-}
-fn advance(rows: &mut Rows) -> Result<Option<Value>> {
-    match rows.next() {
-        Some(line) => Ok(Some(serde_json::from_str(&line?)?)),
-        None => Ok(None),
-    }
-}
 // Match the reader's union semantics: maximum authority weight, summed
 // count. A document number without its generation is ambiguous, so omit
 // the direct hydration shortcut on all multi-generation shards.
@@ -242,14 +232,26 @@ fn merge_sidecar(base: &Path, delta: &Path, out: &Path, suggest: bool) -> Result
     } else {
         "terms.jsonl.gz"
     };
-    let mut a = rows(base, name)?;
-    let mut b = rows(delta, name)?;
-    let mut next_a = advance(&mut a)?;
-    let mut next_b = advance(&mut b)?;
-    let mut writer = GzEncoder::new(
-        BufWriter::new(File::create(out.join(name))?),
-        Compression::fast(),
-    );
+    let mut a = Rows::open(base, name)?;
+    let mut b = Rows::open(delta, name)?;
+    let mut next_a = a.advance()?;
+    let mut next_b = b.advance()?;
+    let mut suggestions = if suggest {
+        Some(Writer::create(
+            out,
+            crate::sidecar::name(delta) != "suggest.jsonl.gz",
+        )?)
+    } else {
+        None
+    };
+    let mut terms = if !suggest {
+        Some(GzEncoder::new(
+            BufWriter::new(File::create(out.join(name))?),
+            Compression::fast(),
+        ))
+    } else {
+        None
+    };
     fn key(item: &Value) -> Result<&str> {
         item.as_str()
             .or_else(|| item[0].as_str())
@@ -277,16 +279,30 @@ fn merge_sidecar(base: &Path, delta: &Path, out: &Path, suggest: bool) -> Result
                 result[2] = json!(count(&result)? + count(&other)?);
             }
         }
-        serde_json::to_writer(&mut writer, &result)?;
-        writer.write_all(b"\n")?;
+        if let Some(w) = suggestions.as_mut() {
+            w.push(
+                key(&result)?,
+                result[1].as_u64().context("weight")?,
+                result[2].as_u64().context("count")?,
+                0,
+            )?;
+        } else if let Some(w) = terms.as_mut() {
+            serde_json::to_writer(&mut *w, &result)?;
+            w.write_all(b"\n")?;
+        }
         if order != Ordering::Greater {
-            next_a = advance(&mut a)?;
+            next_a = a.advance()?;
         }
         if order != Ordering::Less {
-            next_b = advance(&mut b)?;
+            next_b = b.advance()?;
         }
     }
-    writer.finish()?.flush()?;
+    if let Some(w) = terms {
+        w.finish()?.flush()?;
+    }
+    if let Some(w) = suggestions {
+        w.finish()?;
+    }
     Ok(())
 }
 
@@ -341,6 +357,8 @@ fn base_ready(
         let full = read(&full)?;
         let min = read(&min)?;
         if full["total"] != g["total"]
+            || full["local_id_map"] != min["local_id_map"]
+            || min["local_id_map"] != g["local_id_map"]
             || full["id_map_format"] != min["id_map_format"]
             || min["id_map_format"] != g["id_map_format"]
             || (!g["id_map_format"].is_null() && g["id_map_format"] != crate::docs::ORDINAL_MAP)
@@ -377,7 +395,7 @@ pub fn update(
         || !previous.join("manifest.min.json").is_file()
         || ![
             "terms.jsonl.gz",
-            "suggest.jsonl.gz",
+            crate::sidecar::name(&base),
             "types.json",
             "corpus.sha256",
         ]
@@ -447,7 +465,7 @@ pub fn update(
     copy_objects(previous, output, true)?;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let (mut manifest, mut full) = if diff.rows.is_empty() {
-        for name in ["terms.jsonl.gz", "suggest.jsonl.gz", "types.json"] {
+        for name in ["terms.jsonl.gz", crate::sidecar::name(&base), "types.json"] {
             link(&base.join(name), &sidecars.join(name))?;
         }
         (root, read(&previous.join("manifest.json"))?)
@@ -486,6 +504,8 @@ pub fn update(
             crate::stats(&[("fresh".into(), fresh.to_owned())], &summary)?;
             config["scoringStats"] = json!(summary);
         }
+        config["osmDocs"] = Value::Null;
+        config["docs"] = json!(diff.rows.len());
         let delta = build(&path, &dir, &config)?;
         gens.push(generation(&delta, number));
         let alive: usize = gens

@@ -243,20 +243,26 @@ objects before refreshing direct regional URLs. The final scoring check
 still runs. A change of baseline rebuilds affected shards. Cross-region
 routing tables wait for all shards and retain the configured order.
 
-The production search pipeline stores each display record once. New
-generations sample up to 128 documents and choose 8, 16 or 32 rows per
-compressed column page. Repeated street, city and country strings share
-the gzip dictionary within each page. Larger pages reduce storage and can
-increase transfer for scattered hits. New pages retain aliases so readers
-can verify exact names. The ID map stores one JSON string per record
-(`rf-id-map-ordinal-v1`). Its zero-based ordinal supplies the local ID.
-Incremental updates also accept the previous explicit ID pairs.
-Upgrade JS, Rust and WASM clients to Rangefind commit `003ad87` or a
-compatible release before using these shards. Version 0.6.2 may miss results.
-The builder converts dense checkpoints by replaying only display fields
-from the saved corpus and verifying its ordered SHA-256. It reuses postings,
-facets, roads and scoring. Regions with spatial capsules keep dense records.
-Use Rangefind `0b62a8c` or later for JS updates and compaction of ordinal maps.
+The production search pipeline samples up to 128 documents per segment
+and selects 8, 16 or 32 rows per compressed page. OSM places and civic
+addresses can use different sizes. Repeated strings share the gzip
+dictionary within each page. The map reads previews first and loads
+details on selection. Full records remain the reader default. Scattered
+full reads can cost more. The [benchmarks](native/search/BENCHMARKS.md)
+include both access patterns. Regions with spatial capsules keep dense records.
+
+Upgrade JS, Rust and WASM clients to Rangefind commit `524ee46` or a
+compatible release before using mixed pages. Version 0.6.2 may miss results.
+Existing staged shards can finish without reindexing. New native uploads
+keep ordinal ID maps on the worker for incremental joins and mark them
+with `local_id_map`. Keep these files with their checkpoints. Offline builds
+still expose ID maps. The worker can read both old JSONL and compact binary
+suggestion files. Geographic coverage hints let readers skip empty areas
+of a region when a query has spatial bounds.
+
+[Incremental downloads](native/PBF_DELTAS.md) are optional. Set
+`PBF_DELTA_CACHE_MIB` to cap the aggregate size of retained PBF seeds.
+The downloader falls back to a full transfer when reuse is poor.
 
 Incremental search still streams both inputs and checks the ordered corpus
 digest. It compares unchanged rows and quarter-degree cells inside windows
@@ -270,6 +276,10 @@ roots and queries the staged objects using the Rangefind reader. It repairs
 missing objects from retained files or rebuilds an affected search shard
 from the saved corpus. Store errors stop publication. To check staged shards
 without writing, run `osm-indexer --check-store --regions andorra,albania`.
+The worker always lists the remote objects. For up to 24 hours it can
+reuse a successful readback if the shard identity, local manifests, reader
+pin, probe code and remote binary inventory including ETags match. Explicit
+audits bypass this cache.
 First builds, forced scoring, subsets and runs without R2 use the normal
 full-corpus scoring pass. Changing worker counts or deadlines
 preserves the active session.

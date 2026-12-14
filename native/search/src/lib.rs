@@ -10,6 +10,7 @@ pub use generations::{regroup, update};
 use sha2::{Digest, Sha256};
 mod runs;
 mod scoring;
+pub mod sidecar;
 use anyhow::{ensure, Context, Result};
 pub use scoring::stats;
 use serde_json::{json, Value};
@@ -34,6 +35,7 @@ pub const PACK_GROUPS: &[(&str, &str)] = &[
     ("geo", "geo/point-packs"),
     ("geoCategoryCells", "geo/category-cells/packs"),
     ("docPages", "docs/page-packs"),
+    ("docExtras", "docs/extra-packs"),
     ("queryBundles", "bundles/packs"),
     ("docValueSidecars", "doc-values"),
 ];
@@ -165,6 +167,10 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         "rankPrior":{"field":"prominence","boost":0.45,"overfetch":4},
         "analysis":rangefind::analysis::default_analysis_profile(),
         "search":{"postingOrder":"doc-id","typo":{"mode":"main-index","trigger":"zero-or-weak","maxEdits":2,"maxTokenCandidates":8,"maxQueryPlans":5,"maxCorrectedSearches":3,"maxShardLookups":12}}});
+    if config["privateIdMap"] == true {
+        manifest.as_object_mut().unwrap().remove("id_map");
+        manifest["local_id_map"] = json!(true);
+    }
     if docs::adaptive(config) {
         manifest["id_map_format"] = json!(docs::ORDINAL_MAP);
     }
@@ -191,7 +197,12 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         .as_array()
         .is_some_and(|a| !a.is_empty()));
     postings::terms(output, postings, scoring, &filters, &mut manifest)?;
-    postings::authority(output, authority, &mut manifest)?;
+    postings::authority(
+        output,
+        authority,
+        &mut manifest,
+        config["compactSuggestions"] == true || config["mixedDocPages"] == true,
+    )?;
     stage.close()?;
     let mut full = manifest.clone();
     // The object collector cannot inspect transitive references inside

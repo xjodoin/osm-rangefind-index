@@ -38,11 +38,14 @@ pub(super) fn stream<T: Send, U: Send>(
 }
 
 #[derive(Default)]
-pub(super) struct Budget(Mutex<u64>);
+pub(super) struct Budget {
+    pending: Mutex<u64>,
+    seeds: std::sync::OnceLock<PathBuf>,
+}
 
 impl Budget {
     pub(super) fn available(&self, dir: &Path, reserve: u64, extra: u64) -> bool {
-        let pending = self.0.lock().unwrap();
+        let pending = self.pending.lock().unwrap();
         room(dir, reserve.saturating_add(*pending), extra).is_ok()
     }
 
@@ -56,17 +59,24 @@ impl Budget {
         run: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         {
-            let mut pending = self.0.lock().unwrap();
-            room(dir, reserve.saturating_add(*pending), extra)?;
+            let mut pending = self.pending.lock().unwrap();
+            if let Err(e) = room(dir, reserve.saturating_add(*pending), extra) {
+                let Some(path) = self.seeds.get() else {
+                    return Err(e);
+                };
+                replication::purge(path)?;
+                room(dir, reserve.saturating_add(*pending), extra)?;
+            }
             *pending += extra;
         }
         let result = run();
-        *self.0.lock().unwrap() -= extra;
+        *self.pending.lock().unwrap() -= extra;
         result
     }
 }
 
 pub(super) struct Task {
+    seed: Option<replication::Seed>,
     region: Value,
     dir: PathBuf,
     corpus_key: Option<String>,
@@ -135,6 +145,7 @@ impl Task {
             config["portalRegions"] = neighbors(region, &job.regions)?;
         }
         Ok(Some(Self {
+            seed: replication::Seed::plan(job, k)?,
             region: region.clone(),
             dir: job.args.work.join("regions").join(k),
             corpus_key: key.map(str::to_owned),
@@ -185,7 +196,7 @@ impl Task {
     }
 
     pub(super) fn fetch(
-        self,
+        mut self,
         client: &Client,
         budget: &Budget,
         reserve: u64,
@@ -197,12 +208,18 @@ impl Task {
             check()?;
             fs::create_dir_all(&self.dir)?;
             let source = retry(|| Input::describe(&region, &self.dir, client), &check)?;
+            let seed = self.seed.take();
             let ready = self.prepare(source);
             if ready.extract || ready.graphs.iter().any(|g| g.build) {
-                retry(
-                    || ready.source.acquire(client, budget, reserve, &check),
-                    &check,
-                )?;
+                if let Some(seed) = seed.filter(|_| ready.source.url.is_some()) {
+                    budget.seeds.get_or_init(|| seed.dir.clone());
+                    seed.acquire(&ready.source, client, budget, reserve, &check)?;
+                } else {
+                    retry(
+                        || ready.source.acquire(client, budget, reserve, &check),
+                        &check,
+                    )?;
+                }
             }
             Ok(ready)
         })();
@@ -295,7 +312,7 @@ mod tests {
             anyhow::bail!("transfer failed")
         });
         assert_eq!(result.unwrap_err().to_string(), "transfer failed");
-        assert_eq!(*budget.0.lock().unwrap(), 0);
+        assert_eq!(*budget.pending.lock().unwrap(), 0);
         Ok(())
     }
 

@@ -78,6 +78,7 @@ fn publish(
         store.send(&format!("{prefix}/{name}"), compact.clone())?;
         entry["manifest"] = json!(name);
         entry["total"] = m["total"].clone();
+        attach_coverage(entry, &m);
         entry["features"] = json!({});
         for key in ["facetSummaryUint32", "geoCapsules", "geoCategoryCells"] {
             if m["features"][key] == true {
@@ -337,7 +338,7 @@ mod tests {
             let path = job.pending(k);
             let mut w = GzEncoder::new(File::create(&path)?, Compression::fast());
             for i in 0..12 {
-                let doc = json!({"id":format!("{k}/{i}"),"name":"Montréal","search_name":"Montreal","category":if i==0 {"amenity"} else {"place"},"type":"city","geo_lat":45.5,"geo_lon":-73.5,"lat":45.5,"lon":-73.5,"prominence":10,"population":10000});
+                let doc = json!({"id":format!("{k}/{i}"),"name":"Montréal","search_name":"Montreal","aliases":["Montréal QC"],"details":{"level":"1"},"category":if i==0 {"amenity"} else {"place"},"type":"city","geo_lat":45.5,"geo_lon":-73.5,"lat":45.5,"lon":-73.5,"prominence":10,"population":10000});
                 writeln!(w, "{doc}")?;
             }
             w.finish()?;
@@ -433,12 +434,13 @@ mod tests {
                 .as_str()
                 .unwrap();
             if k == "a" {
-                // Dense conversion retains the legacy field list. Adaptive
-                // pages also carry the aliases column.
+                // Dense conversion retains the legacy field list and stores details inline.
                 assert_ne!(new_pointer, pointer);
                 assert!(updated["id_map_format"].is_null());
+                assert!(updated["docs"]["extras"].is_null());
             } else {
                 assert_eq!(new_pointer, pointer);
+                assert_eq!(updated["docs"]["extras"]["total"], 12);
             }
             assert!(store
                 .previous(&format!("{prefix}/{new_pointer}"))?

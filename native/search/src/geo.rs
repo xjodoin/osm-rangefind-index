@@ -82,6 +82,39 @@ fn split(points: &mut [Point], size: usize) {
     split(lo, size);
     split(hi, size);
 }
+// Reuse the first three existing KD splits. Round each bound outwards
+// to a hundredth of a degree to keep the worldwide root small.
+fn coverage(points: &[Point], size: usize, depth: usize, boxes: &mut Vec<[f64; 4]>) {
+    // A leaf straddling the date line would otherwise span the globe.
+    if depth == 3 {
+        let all = Bounds::of(points);
+        if all.east.abs_diff(all.west) > 1_800_000_000 {
+            let mut bands: [Option<Bounds>; 8] = [None; 8];
+            for p in points {
+                let i = ((p.lon as i64 + 1_800_000_000) / 450_000_000) as usize;
+                let b = bands[i].get_or_insert_with(|| Bounds::of(std::slice::from_ref(p)));
+                b.south = b.south.min(p.lat);
+                b.north = b.north.max(p.lat);
+                b.west = b.west.min(p.lon);
+                b.east = b.east.max(p.lon);
+            }
+            boxes.extend(bands.into_iter().flatten().map(rounded));
+            return;
+        }
+    }
+    if depth > 0 && points.len() > size {
+        let (lo, hi) = points.split_at(points.len().div_ceil(size) / 2 * size);
+        coverage(lo, size, depth - 1, boxes);
+        coverage(hi, size, depth - 1, boxes);
+        return;
+    }
+    boxes.push(rounded(Bounds::of(points)));
+}
+fn rounded(b: Bounds) -> [f64; 4] {
+    let down = |n: i32| f64::from(n.div_euclid(100_000)) / 100.;
+    [down(b.south), down(b.west), -down(-b.north), -down(-b.east)]
+}
+
 fn leaf(
     points: &[Point],
     packs: &mut Packs,
@@ -167,6 +200,8 @@ impl Points {
         let root = Bounds::of(points);
         let size = size.clamp(32, 8192);
         split(points, size);
+        let mut boxes = Vec::new();
+        coverage(points, size, 3, &mut boxes);
         let mut capsules = pointers
             .map(|p| Capsules::new(dir, p, points.iter().map(|p| p.doc)))
             .transpose()?;
@@ -225,6 +260,7 @@ impl Points {
             vec![]
         };
         let mut geo = json!({"storage":"range-pack-v1","compression":"gzip-member","directory_format":"rfgeotreeroot-v1","page_format":"rfgeoleafpage-v1","leaf_size":size,"fields":{"location":{"category_cells":indexes,"name":"location","lat_component":"location.lat","lon_component":"location.lon","total":points.len(),"leaf_size":size,"leaves":count,"levels":levels,"branches":branches,"bbox":{"minLatE7":root.south,"maxLatE7":root.north,"minLonE7":root.west,"maxLonE7":root.east},"directory":{"format":"rfgeotreeroot-v1","compression":"gzip-member","file":file,"content_hash":digest,"immutable":true,"bytes":n,"logical_bytes":bytes.len()}}}});
+        geo["fields"]["location"]["coverage"] = json!(boxes);
         if pointers.is_some() {
             geo["page_format"] = json!("rfgeoleafpage-v2");
             geo["fields"]["location"]["capsules"] = json!({"format":"rfgeocapsule-v1","page_format":"rfgeoleafpage-v2","fields":FIELDS,"rows":points.len()});
@@ -367,4 +403,34 @@ fn cells(dir: &Path, points: &[Point], filters: &Filters, size: usize) -> Result
     Ok(
         json!({"field":"location","facet":"type","levels":[9,12,15],"block_zoom":9,"code_group_size":16,"max_cells_per_query":48,"codes":codes,"all_code":0,"records":records,"format":"rfgeocategorycell-v1","directory":directory,"pack_dir":"geo/category-cells/packs"}),
     )
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    #[test]
+    fn bounds_include_every_quantized_coordinate() {
+        let mut points = (0..1234)
+            .map(|doc| Point {
+                doc,
+                lat: (doc * 1_001_003) as i32 - 700_000_000,
+                lon: if doc % 2 == 0 {
+                    -1_799_999_999
+                } else {
+                    1_799_999_999
+                },
+            })
+            .collect::<Vec<_>>();
+        split(&mut points, 32);
+        let mut boxes = vec![];
+        coverage(&points, 32, 3, &mut boxes);
+        assert_eq!(boxes.len(), 2);
+        for p in points {
+            let (y, x) = (p.lat as f64 / 1e7, p.lon as f64 / 1e7);
+            assert!(boxes
+                .iter()
+                .any(|b| y >= b[0] && y <= b[2] && x >= b[1] && x <= b[3]));
+        }
+        assert!(boxes.iter().all(|b| b[1] > 179. || b[3] < -179.));
+    }
 }
