@@ -70,3 +70,17 @@ are individual NPPES practitioners with matched Canadian business locations.
   returned 91 addresses, 81 phone numbers, 84 websites, 31 opening hours
   and 32 emails. Opening hours remain less common than in the original
   sample (46 of 100).
+
+## Named listings, 2026-12-14 at 18:31 UTC
+
+The new CDN snapshot has 90,217 listings. Of 1,714 named records,
+149 are from NPPES, 142 from Transport Canada and 1,423 from
+ClinicalTrials.gov. Ontario increased from 91 to 941 and Québec from
+23 to 394. There are 1,640 distinct normalized names. Neither a name
+nor a name and site pair is guaranteed to uniquely identify a person.
+
+With the TakeCare API ranking from 0796b37e6, all 1,714 published
+records appeared in the top ten by their indexed names, both with
+and without coordinates. The 20 bilingual pairs retained their shared
+top-ten match. These are retrieval tests using the indexed names.
+They do not measure population recall or validate affiliations.

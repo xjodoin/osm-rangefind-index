@@ -92,3 +92,26 @@ The professional benchmark verifies the manifest hashes before ranking.
 PYTHONPATH=. python ../osm-rangefind-index/scripts/health/benchmark_professions.py "$SNAPSHOT"
 PYTHONPATH=. python ../osm-rangefind-index/scripts/health/benchmark.py "$SNAPSHOT" "$BASELINE"
 ```
+
+
+## Additional named listings
+
+The weekly collector walks Transport Canada's public designated marine
+examiner directory with one request at a time. A full postal code, street
+token and matching civic number connect the office to a geocoded address.
+The source address determines the location. No affiliation with the
+business sharing that address is implied.
+
+The ClinicalTrials.gov API supplies active Canadian trial sites. Only
+investigators explicitly recorded at a Canadian site or principal
+investigators of a single-site study with reported clinical credentials
+are eligible. Site matches require a full postal code, city and facility
+name evidence. Clinical research locations carry study_site_only and a
+bilingual address prefix. Do not interpret them as patient appointments,
+registration checks or practice locations. See [source terms](NOTICE.md).
+
+After the native base build, people.py appends these roles to the other
+partition, updates the prefix postings, records input digests and the
+ClinicalTrials.gov source timestamp, and enforces size and coverage checks.
+Run it only once against a fresh base. Failed collection or validation
+stops promotion and leaves the last published manifest available.

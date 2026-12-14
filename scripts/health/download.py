@@ -11,6 +11,7 @@ import requests
 import pyarrow.parquet as pq
 import pyarrow.fs as fs
 from registry import fetch_registries
+from public_registers import trials, examiners
 
 QC = "https://www.donneesquebec.ca/recherche/dataset/51998b55-7d4c-4381-8c20-0ac1cd9c1b87/resource/2aa06e66-c1d0-4e2f-bf3c-c2e413c3f84d/download/installationscsv.csv"
 BC = "https://catalogue.data.gov.bc.ca/dataset/f5b6bfad-d06a-4952-ae47-976fb5092bcc/resource/681b4fa5-13a5-4273-a189-fc101f0f8356/download/hlbc_pharmacies.csv"
@@ -141,6 +142,8 @@ def fetch(folder, release):
         raise ValueError("No Canadian Overture coverage")
     (folder / "release").write_text(release)
     fetch_registries(folder, download)
+    examiners(folder)
+    trials(folder)
     checksums = {}
     for path in sorted(folder.iterdir()):
         with path.open("rb") as stream:

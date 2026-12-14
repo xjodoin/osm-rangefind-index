@@ -41,7 +41,8 @@ for kind, metadata in manifest["partitions"].items():
         raise ValueError("Digest mismatch for " + kind)
     indexes[kind] = json.loads(gzip.decompress(data))
 
-rf.load_partition = indexes.get
+# Exercise the same warm path as a worker with all seven validated partitions.
+rf._partitions.update({k: (float("inf"), None, v) for k, v in indexes.items()})
 location = (45.5017, -73.5673)
 shared = hits = total = relevant = 0
 for en, fr, label in CASES:
@@ -77,4 +78,9 @@ print(
     total,
 )
 print("Pairs sharing a matching listing", shared, "of", len(CASES))
-print("Named individuals in top ten at own site", found, "of", len(named))
+print("Named listings in top ten at own site", found, "of", len(named))
+without_location = sum(
+    any(x["id"] == row["id"] for x in rf.search_professionals(row["name"])) for row in named
+)
+print("Named listings in top ten without coordinates", without_location, "of", len(named))
+print("Distinct normalized names", len({row["key"] for row in named}))
