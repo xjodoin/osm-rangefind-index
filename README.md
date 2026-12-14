@@ -17,7 +17,7 @@ redirects logs before handing control to the executable.
 ## Setup
 
 Build with stable Rust and a C toolchain for bundled SQLite and libdeflate.
-The lockfile pins the Rangefind v0.6.1 reader and analysis code.
+The lockfile pins the Rangefind v0.6.2 reader and analysis code.
 
 ```sh
 cargo build --locked --release --manifest-path native/Cargo.toml

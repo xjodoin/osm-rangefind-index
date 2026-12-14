@@ -16,6 +16,7 @@ mod documents;
 mod extract;
 mod gc;
 mod geometry;
+mod health;
 mod pipeline;
 mod routing;
 mod store;
@@ -134,6 +135,8 @@ struct Options {
 }
 #[derive(clap::Subcommand, Debug)]
 enum Command {
+    /// Encode the healthcare collector's JSON lines in a private staging directory.
+    Health { inputs: PathBuf, output: PathBuf },
     /// Rebuild category aliases from retained native shard vocabularies.
     Lexicon {
         #[arg(long)]
@@ -245,6 +248,9 @@ impl Drop for Lock {
 fn main() -> Result<()> {
     let args = Options::parse();
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
+    if let Some(Command::Health { inputs, output }) = &args.command {
+        return health::build(inputs, output, std::io::stdin().lock());
+    }
     if let (Some(input), Some(output)) = (&args.extract, &args.output) {
         let docs = extract::extract(input, output)?;
         println!("{docs} documents");

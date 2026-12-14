@@ -18,15 +18,15 @@ See [the notices](NOTICE.md) and [baseline results](RESULTS.md).
 
 ## Index host
 
-Use Linux, Python 3.12, GNU tools and Node 22 or newer. Run from
+Use Linux, Python 3.12, GNU tools and the installed Rust indexer. Run from
 /srv/osm-rangefind-index as the ubuntu service user. Allow at least 6 GB free.
-Install the matching Rangefind module from revision 132341e or later until the
-published package exports buildResourceIndex.
+The Python collectors stream JSON lines into `osm-indexer health`. The
+reference JavaScript encoder is only needed for compatibility tests.
 
 ```sh
 python3 -m venv work/health/venv
 work/health/venv/bin/python -m pip install -r scripts/health/requirements.txt
-install -m644 ../rangefind/src/integrations/osm/resource_index.js work/health/resource_index.mjs
+work/native/osm-indexer health --help
 work/health/venv/bin/python -m unittest discover -s scripts/health
 sudo install -m644 deploy/systemd/osm-rangefind-health.* /etc/systemd/system/
 sudo systemctl daemon-reload

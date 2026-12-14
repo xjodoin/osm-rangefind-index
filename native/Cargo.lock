@@ -1248,6 +1248,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "unicode-normalization",
  "walkdir",
 ]
 
@@ -1528,8 +1529,8 @@ dependencies = [
 
 [[package]]
 name = "rangefind"
-version = "0.6.1"
-source = "git+https://github.com/xjodoin/rangefind?tag=v0.6.1#3e19a9a6796ccb9b155a10d60b687b7517f6a71f"
+version = "0.6.2"
+source = "git+https://github.com/xjodoin/rangefind?tag=v0.6.2#52d0b7c595fa3bb8b4d98da632b48d3c2b2ebf80"
 dependencies = [
  "flate2",
  "serde_json",

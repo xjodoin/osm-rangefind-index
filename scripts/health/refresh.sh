@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 base="$PWD/work/health"
 export PATH="$base/venv/bin:$PATH" PYTHONPATH="$PWD/scripts/health"
-export RANGEFIND_OSM="${RANGEFIND_OSM:-$base/resource_index.mjs}"
+binary="${OSM_INDEXER_BIN:-$PWD/work/native/osm-indexer}"
+[[ -x "$binary" ]] || { echo "Missing indexer at $binary" >&2; exit 1; }
 exec 8>"$base/refresh.lock"
 flock -n 8 || exit 0
 stage=$(mktemp -d "$base/build.XXXXXXXX")
@@ -23,5 +24,5 @@ for region in REGIONS:
 file.write_text(json.dumps(checks))
 PY
 python scripts/health/collect.py "$stage/inputs" "$stage/osm" |
-  node scripts/health/build.mjs "$stage/inputs" "$stage/output"
+  "$binary" health "$stage/inputs" "$stage/output"
 python scripts/health/activate.py "$stage/output" "$base/current"

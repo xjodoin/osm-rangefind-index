@@ -17,7 +17,7 @@ chrono = "0.4"
 flate2 = { version="1", features=["zlib-rs"] }
 osmpbf = "0.3"
 roaring = "0.11"
-rangefind = { git="https://github.com/xjodoin/rangefind", tag="v0.6.1", default-features=false, features=["analysis","authority"] }
+rangefind = { git="https://github.com/xjodoin/rangefind", tag="v0.6.2", default-features=false, features=["analysis","authority"] }
 reqwest = { version="0.12", default-features=false, features=["blocking","rustls-tls","json"] }
 sha2="0.10"
 futures="0.3"
@@ -31,6 +31,7 @@ tempfile="3"
 rayon="1"
 ctrlc={version="3",features=["termination"]}
 md-5="0.10"
+unicode-normalization="0.1"
 
 object_store = { version = "0.12", features=["aws"] }
 tokio = { version = "1", features=["rt-multi-thread"] }
