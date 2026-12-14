@@ -1,0 +1,23 @@
+[Unit]
+Description=Refresh Canadian Rangefind healthcare directory
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=12h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/srv/osm-rangefind-index
+ExecStart=/bin/bash scripts/health/refresh.sh
+TimeoutStartSec=3h
+Restart=on-failure
+RestartSec=1h
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=4G
+CPUQuota=200%
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/osm-rangefind-index/work/health

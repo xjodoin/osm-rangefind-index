@@ -2,3 +2,4 @@ node_modules/
 work/
 logs/
 .env
+__pycache__/
