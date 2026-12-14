@@ -184,15 +184,19 @@ fn query(store: &Arc<Store>, dir: &Path, prefix: &str) -> Result<()> {
         if let Some(expected) = manifest["initial_results"][0]["id"].as_str() {
             ensure!(docs[0]["id"] == expected, "first document changed");
         }
-        if let Some(category) = docs[0]["category"].as_str().filter(|_| {
-            manifest["facets"]["category"]["count"]
-                .as_u64()
-                .unwrap_or(0)
-                > 0
-        }) {
+        // Prefer a category different from the unfiltered first hit.
+        // Facets take arrays. A bare string is interpreted as characters.
+        let category = manifest["initial_results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["category"].as_str())
+            .find(|&c| !c.is_empty() && docs[0]["category"] != c)
+            .or_else(|| docs[0]["category"].as_str().filter(|c| !c.is_empty()));
+        if let Some(category) = category {
             let results = call(
                 "search",
-                json!({"q":"","size":1,"filters":{"facets":{"category":category}}}),
+                json!({"q":"","size":1,"filters":{"facets":{"category":[category]}}}),
             )?;
             ensure!(
                 results["results"][0]["category"] == category,

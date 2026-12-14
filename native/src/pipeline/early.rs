@@ -298,7 +298,7 @@ mod tests {
             let path = job.pending(k);
             let mut w = GzEncoder::new(File::create(&path)?, Compression::fast());
             for i in 0..12 {
-                let doc = json!({"id":format!("{k}/{i}"),"name":"Montréal","search_name":"Montreal","category":"place","type":"city","geo_lat":45.5,"geo_lon":-73.5,"lat":45.5,"lon":-73.5,"prominence":10,"population":10000});
+                let doc = json!({"id":format!("{k}/{i}"),"name":"Montréal","search_name":"Montreal","category":if i==0 {"amenity"} else {"place"},"type":"city","geo_lat":45.5,"geo_lon":-73.5,"lat":45.5,"lon":-73.5,"prominence":10,"population":10000});
                 writeln!(w, "{doc}")?;
             }
             w.finish()?;
