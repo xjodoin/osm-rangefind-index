@@ -476,3 +476,21 @@ curl --request POST \
   --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
   --json @deploy/cloudflare-cache-rules.json
 ```
+
+### Canadian place autocomplete
+
+A complete root publication with all 13 Canadian shards and five minutes of
+budget remaining refreshes `canada/places-v1.json`. The main index can still
+publish if this optional step fails. Readers fall back to normal shard search
+if the compact file is unavailable. The refresh reads the compressed Canadian
+corpora, then uses Python 3 (standard library only) to add hospital sites from
+[Québec's M02 facility directory](https://www.donneesquebec.ca/recherche/dataset/fichiers-cartographiques-m02-des-installations-et-etablissements).
+The original OSM and Québec attributions, data dates and the Québec license
+are recorded in the file. Keep both attributions visible to users.
+
+Build a local preview after regional cleanup with
+`node scripts/build_canada_places.mjs work work/ca.json` followed by
+`python3 scripts/add_quebec_hospitals.py work/ca.json work/places.json`.
+Rows contain the ID, display name, shard, latitude, longitude, type,
+population and city. The Rangefind OSM place lookup uses the last two fields
+to rank localities and resolve qualified hospital names.

@@ -65,6 +65,7 @@ import { writeShardedRootManifest } from "rangefind/shards";
 import * as rangefindShards from "rangefind/shards";
 import { readConfig } from "rangefind/config";
 import * as rangefindOsmNode from "rangefind/osm/node";
+import { refreshCanadaPlaces } from "./lib/canada_places.mjs";
 import { createR2Store, listLocalFiles } from "./lib/r2_store.mjs";
 import {
   createAdaptiveStageLimiter,
@@ -2822,6 +2823,15 @@ async function main() {
       saveState(state);
       log("Publish complete.");
       pipelineComplete = true;
+      if (!args.partial && !outOfTime(5 * 60_000) &&
+          rootManifest.shards.filter(shard => shard.groups?.includes("canada")).length === 13) {
+        try {
+          await refreshCanadaPlaces(store, WORK, rootManifest);
+          log("Canadian place index refreshed.");
+        } catch (error) {
+          log(`Canadian place index refresh failed; retaining the previous copy: ${error.message}`);
+        }
+      }
     } else {
       log("Some shards not uploaded yet; root manifest NOT updated remotely (stays consistent).");
     }
