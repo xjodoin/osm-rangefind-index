@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh US healthcare data weekly
+
+[Timer]
+OnCalendar=Thu *-*-* 03:15:00 America/Montreal
+Persistent=true
+
+[Install]
+WantedBy=timers.target
