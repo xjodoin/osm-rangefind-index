@@ -21,6 +21,7 @@ jobs:
       - run: npm ci && npm test
         working-directory: .
       - run: node search/tests/reader.mjs
+      - run: node tests/health.mjs
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'

@@ -23,6 +23,6 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1090.0",
-    "rangefind": "^0.6.1"
+    "rangefind": "^0.6.2"
   }
 }
