@@ -2,6 +2,7 @@
 Description=OSM Rangefind weekend indexing window
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=!/srv/osm-rangefind-index/work/native-v1/continuous.request
 
 [Service]
 Type=oneshot

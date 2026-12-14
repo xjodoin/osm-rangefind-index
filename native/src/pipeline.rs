@@ -1,6 +1,8 @@
 //! Durable stage transitions. Never advance a fingerprint before the output
 //! is closed and installed, or an upload identity before its manifest lands.
+mod downloads;
 use crate::{store::Store, *};
+use downloads::{Budget, Graph, Ready, Task};
 use reqwest::{
     blocking::Client,
     header::{CONTENT_LENGTH, ETAG, LAST_MODIFIED},
@@ -236,7 +238,13 @@ impl Input {
             size,
         })
     }
-    fn acquire(&self, client: &Client, reserve: u64) -> Result<()> {
+    fn acquire(
+        &self,
+        client: &Client,
+        budget: &Budget,
+        reserve: u64,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
         let Some(url) = &self.url else { return Ok(()) };
         let marker = self.path.with_extension("identity");
         if self.path.metadata().is_ok_and(|m| m.len() == self.size)
@@ -245,36 +253,50 @@ impl Input {
             return Ok(());
         }
         let base = self.path.parent().unwrap();
-        room(base, reserve, self.size)?;
-        let mut part = tempfile::NamedTempFile::new_in(base)?;
-        let mut r = client.get(url).send()?.error_for_status()?;
-        ensure!(
-            r.content_length().is_none_or(|n| n == self.size),
-            "changed PBF size"
-        );
-        if !self.modified.is_empty() {
+        budget.with_room(base, reserve, self.size, || {
+            let k = base.file_name().unwrap().to_string_lossy();
+            eprintln!("[{}] downloading {k} ({} bytes)", now(), self.size);
+            let started = Instant::now();
+            let mut part = tempfile::NamedTempFile::new_in(base)?;
+            let mut r = client.get(url).send()?.error_for_status()?;
             ensure!(
-                r.headers().get(LAST_MODIFIED).and_then(|x| x.to_str().ok())
-                    == Some(&self.modified),
-                "PBF changed between HEAD and download"
+                r.content_length().is_none_or(|n| n == self.size),
+                "changed PBF size"
             );
-        }
-        let mut buf = vec![0u8; 512 * 1024];
-        loop {
-            running()?;
-            let n = r.read(&mut buf)?;
-            if n == 0 {
-                break;
+            if !self.modified.is_empty() {
+                ensure!(
+                    r.headers().get(LAST_MODIFIED).and_then(|x| x.to_str().ok())
+                        == Some(&self.modified),
+                    "PBF changed between HEAD and download"
+                );
             }
-            part.write_all(&buf[..n])?
-        }
-        ensure!(
-            part.as_file().metadata()?.len() == self.size,
-            "short PBF download"
-        );
-        part.as_file().sync_all()?;
-        part.persist(&self.path)?;
-        save(&marker, &json!(self.key))
+            let mut buf = vec![0u8; 512 * 1024];
+            let mut received = 0u64;
+            loop {
+                check()?;
+                let n = r.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                received += n as u64;
+                ensure!(received <= self.size, "oversized PBF");
+                part.write_all(&buf[..n])?
+            }
+            ensure!(
+                part.as_file().metadata()?.len() == self.size,
+                "short PBF download"
+            );
+            part.as_file().sync_all()?;
+            part.persist(&self.path)?;
+            save(&marker, &json!(self.key))?;
+            eprintln!(
+                "[{}] downloaded {k} ({} bytes in {:.1}s)",
+                now(),
+                self.size,
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
+        })
     }
 }
 struct Job<'a> {
@@ -396,28 +418,25 @@ impl Job<'_> {
         }
         e
     }
-    fn region(&mut self, region: &Value, prepared: &Value, client: &Client) -> Result<()> {
+    fn region(
+        &mut self,
+        region: &Value,
+        prepared: &Value,
+        input: Ready,
+        budget: &Budget,
+    ) -> Result<()> {
+        let Ready {
+            source,
+            key,
+            extract,
+            graphs,
+            config,
+        } = input;
         let k = id(region);
         let dir = self.args.work.join("regions").join(k);
         let data = dir.join("data");
         fs::create_dir_all(&data)?;
-        self.progress("acquiring", k)?;
-        let source = retry(|| Input::describe(region, &dir, client), || self.check())?;
-        let key = digest(&json!([
-            "osm12-native-v1",
-            source.key,
-            prepared["regions"][k]["identity"]
-        ]));
-        let fresh = self.db["regions"][k]["corpusKey"] == key
-            && self
-                .corpus(k)
-                .metadata()
-                .is_ok_and(|m| Some(m.len()) == self.db["regions"][k]["bytes"].as_u64());
-        let mut ready = false;
-        if !self.args.roads_only && !fresh {
-            retry(|| source.acquire(client, self.reserve), || self.check())?;
-            ready = true;
-            room(&dir, self.reserve, source.size / 2)?;
+        if extract {
             let raw = data.join("places.partial.gz");
             let marker = data.join("places.partial.json");
             let meta = load(&marker, Value::Null)?;
@@ -431,7 +450,9 @@ impl Job<'_> {
                 self.progress("extracting", k)?;
                 remove(&marker)?;
                 remove(&raw)?;
-                let docs = extract::extract(&source.path, &raw)?;
+                let docs = budget.with_room(&dir, self.reserve, source.size / 2, || {
+                    extract::extract(&source.path, &raw)
+                })?;
                 save(
                     &marker,
                     &json!({"source":source.key,"docs":docs,"bytes":raw.metadata()?.len()}),
@@ -448,14 +469,11 @@ impl Job<'_> {
                 .filter_map(|s| s["identity"]["records"].as_u64())
                 .sum();
             let cache = std::env::var("ADDRESS_CANDIDATE_CACHE").as_deref() != Ok("0");
-            room(
-                &dir,
-                self.reserve,
-                raw.metadata()?
-                    .len()
-                    .saturating_add(count.saturating_mul(128))
-                    .saturating_add(records.saturating_mul(if cache { 256 } else { 180 })),
-            )?;
+            let extra = raw
+                .metadata()?
+                .len()
+                .saturating_add(count.saturating_mul(128))
+                .saturating_add(records.saturating_mul(if cache { 256 } else { 180 }));
             let has_sources = prepared["regions"][k]["sources"]
                 .as_array()
                 .is_some_and(|x| !x.is_empty());
@@ -466,8 +484,10 @@ impl Job<'_> {
                 self.checkpoint()?;
             }
             let summary = if has_sources {
-                rf_addresses::enrich_with_control(&raw, &corpus, region, prepared, &|| {
-                    self.expired()
+                budget.with_room(&dir, self.reserve, extra, || {
+                    rf_addresses::enrich_with_control(&raw, &corpus, region, prepared, &|| {
+                        self.expired()
+                    })
                 })?
             } else {
                 fs::rename(&raw, &corpus)?;
@@ -490,51 +510,42 @@ impl Job<'_> {
                 remove(&data.join("address-candidates.jsonl.gz"))?;
             }
         }
-        if region["roadIndexes"] != false && !self.profiles.is_empty() {
-            let mut config = self.config["roadIndexes"].clone();
-            config["portalRegions"] = neighbors(region, &self.regions)?;
-            for profile in self.profiles.clone() {
-                self.check()?;
-                let path = format!("routes/{profile}/{k}");
-                let dest = self.root.join(&path);
-                let identity = digest(&json!(["rf-road-v1", source.key, profile, config]));
-                let row = &self.db["regions"][k]["roadIndexes"][&profile];
-                if row["builtFingerprint"] == identity && row["unavailable"] == true {
-                    continue;
-                }
-                let published = self.store.is_some() && row["uploadedFingerprint"] == identity;
-                if row["builtFingerprint"] != identity
-                    || (!published && !dest.join("manifest.json").is_file())
-                {
-                    self.progress("roads", &format!("{k}/{profile}"))?;
-                    if !ready {
-                        retry(|| source.acquire(client, self.reserve), || self.check())?;
-                        ready = true
-                    }
-                    room(&dir, self.reserve, source.size)?;
-                    let manifest = match stage(&dest, |tmp| {
+        for Graph {
+            profile,
+            identity,
+            published,
+            build,
+        } in graphs
+        {
+            self.check()?;
+            let path = format!("routes/{profile}/{k}");
+            let dest = self.root.join(&path);
+            if build {
+                self.progress("roads", &format!("{k}/{profile}"))?;
+                let manifest = match budget.with_room(&dir, self.reserve, source.size, || {
+                    stage(&dest, |tmp| {
                         rf_roads::build(&source.path, tmp, &profile, &config)
-                    }) {
-                        Err(e) if e.is::<rf_roads::NoNetwork>() => {
-                            self.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"unavailable":true,"reason":e.to_string()});
-                            self.checkpoint()?;
-                            continue;
-                        }
-                        other => other?,
-                    };
-                    self.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"manifest":manifest,"neighbors":config["portalRegions"],"dataVersion":source.modified});
+                    })
+                }) {
+                    Err(e) if e.is::<rf_roads::NoNetwork>() => {
+                        self.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"unavailable":true,"reason":e.to_string()});
+                        self.checkpoint()?;
+                        continue;
+                    }
+                    other => other?,
+                };
+                self.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"manifest":manifest,"neighbors":config["portalRegions"],"dataVersion":source.modified});
+                self.checkpoint()?;
+            }
+            if let Some(store) = &self.store {
+                if !published {
+                    store.tree(&dest, &path)?;
+                    self.db["regions"][k]["roadIndexes"][&profile]["uploadedFingerprint"] =
+                        json!(identity);
                     self.checkpoint()?;
                 }
-                if let Some(store) = &self.store {
-                    if !published {
-                        store.tree(&dest, &path)?;
-                        self.db["regions"][k]["roadIndexes"][&profile]["uploadedFingerprint"] =
-                            json!(identity);
-                        self.checkpoint()?;
-                    }
-                    if !self.args.keep_artifacts {
-                        remove(&dest)?;
-                    }
+                if !self.args.keep_artifacts {
+                    remove(&dest)?;
                 }
             }
         }
@@ -963,50 +974,68 @@ impl Job<'_> {
                 .connect_timeout(Duration::from_secs(30))
                 .user_agent("osm-rangefind-index/0.1")
                 .build()?;
+            let workers = self
+                .args
+                .download_workers
+                .map(u64::from)
+                .or_else(|| self.config["acquisitionConcurrency"].as_u64())
+                .unwrap_or(1)
+                .clamp(1, 8) as usize;
+            let tasks = self
+                .regions
+                .iter()
+                .filter_map(|r| Task::plan(self, r, &prepared).transpose())
+                .collect::<Result<Vec<_>>>()?;
             let mut failed = vec![];
-            for r in self.regions.clone() {
-                let k = id(&r);
-                let row = &self.db["regions"][k];
-                if self.db["session"]["done"][k] == true
-                    && (self.args.roads_only
-                        || (row["corpusKey"].is_string()
-                            && self
-                                .corpus(k)
-                                .metadata()
-                                .is_ok_and(|m| Some(m.len()) == row["bytes"].as_u64())))
-                    && (r["roadIndexes"] == false
-                        || self.profiles.iter().all(|p| {
-                            let graph = &row["roadIndexes"][p];
-                            graph["unavailable"] == true
-                                || (graph["builtFingerprint"].is_string()
-                                    && if self.store.is_some() {
-                                        graph["uploadedFingerprint"] == graph["builtFingerprint"]
-                                    } else {
-                                        self.root
-                                            .join(format!("routes/{p}/{k}/manifest.json"))
-                                            .is_file()
-                                    })
-                        }))
-                {
-                    continue;
-                }
-                if !self.selected(&r) {
-                    continue;
-                }
-                self.check()?;
-                if let Err(e) = self.region(&r, &prepared, &client) {
-                    self.check()?;
-                    room(&self.work, self.reserve, 0)?;
-                    eprintln!("{k} acquisition failed: {e:#}");
-                    failed.push(k.to_string());
-                    if failed.len() >= 5 {
-                        break;
-                    }
-                } else {
-                    self.db["session"]["done"][k] = json!(true);
-                    self.checkpoint()?;
-                }
+            let budget = Budget::default();
+            let reserve = self.reserve;
+            let deadline = self.deadline;
+            self.db["run"]["downloadWorkers"] = json!(workers);
+            eprintln!(
+                "[{}] {} regions pending, up to {workers} parallel downloads",
+                now(),
+                tasks.len()
+            );
+            if let Some(first) = tasks.first() {
+                self.progress("acquiring", first.id())?;
             }
+            downloads::stream(
+                tasks,
+                workers,
+                |task, cancel| {
+                    task.fetch(&client, &budget, reserve, || {
+                        running()?;
+                        ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
+                        ensure!(
+                            deadline.is_none_or(|d| Instant::now() < d),
+                            "deadline reached, checkpoint retained"
+                        );
+                        Ok(())
+                    })
+                },
+                |(r, result)| {
+                    self.check()?;
+                    let k = id(&r);
+                    self.progress("acquiring", k)?;
+                    if let Err(e) =
+                        result.and_then(|input| self.region(&r, &prepared, input, &budget))
+                    {
+                        self.check()?;
+                        room(&self.work, self.reserve, 0)?;
+                        eprintln!("{k} acquisition failed: {e:#}");
+                        failed.push(k.to_string());
+                        ensure!(
+                            failed.len() < 5,
+                            "incomplete acquisition: {}",
+                            failed.join(", ")
+                        );
+                    } else {
+                        self.db["session"]["done"][k] = json!(true);
+                        self.checkpoint()?;
+                    }
+                    Ok(())
+                },
+            )?;
             ensure!(
                 failed.is_empty(),
                 "incomplete acquisition: {}",

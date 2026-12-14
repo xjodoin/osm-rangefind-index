@@ -90,6 +90,9 @@ struct Options {
     address_sources: PathBuf,
     #[arg(long, value_delimiter = ',')]
     regions: Vec<String>,
+    /// Parallel region downloads (defaults to acquisitionConcurrency).
+    #[arg(long, env = "INDEX_DOWNLOAD_WORKERS", value_parser = clap::value_parser!(u32).range(1..=8))]
+    download_workers: Option<u32>,
     #[arg(long, default_value_t = 0.)]
     max_hours: f64,
     #[arg(long)]

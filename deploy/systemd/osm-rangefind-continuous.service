@@ -1,0 +1,27 @@
+[Unit]
+Description=OSM Rangefind single uninterrupted index rebuild
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/srv/osm-rangefind-index/work/native-v1/continuous.request
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/srv/osm-rangefind-index
+Environment=INDEX_LOG_FILE=logs/continuous.log
+ExecStart=/srv/osm-rangefind-index/scripts/nightly.sh --download-workers 4
+ExecStartPost=/usr/bin/rm -f /srv/osm-rangefind-index/work/native-v1/continuous.request
+TimeoutStartSec=infinity
+TimeoutStopSec=15min
+KillMode=mixed
+Restart=on-failure
+RestartSec=5min
+CPUWeight=25
+IOWeight=25
+Nice=10
+OOMScoreAdjust=500
+MemoryHigh=20G
+
+[Install]
+WantedBy=multi-user.target

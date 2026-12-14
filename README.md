@@ -198,11 +198,38 @@ retained native vocabularies. Add `--upload` to replace matching public roots.
 
 ## Scheduling (systemd)
 
-Production indexing is weekend-only. The weekend timer starts Saturday at
+By default the weekend timer starts Saturday at
 00:15 Montreal time and gives the resumable pipeline 47 hours, stopping by
 Sunday at 23:15 before the work week. There is intentionally no weekday timer;
 `osm-rangefind-nightly.service` remains available only for an explicit manual
 maintenance run.
+
+The native indexer reads `acquisitionConcurrency` from the regions file (four
+for production). Override it with `--download-workers 1..8` or
+`INDEX_DOWNLOAD_WORKERS`. Workers fetch one PBF each and wait for the indexer
+to take it before fetching another. The next ready region can start while
+larger files are still downloading. Extraction, enrichment, road graphs and
+publication remain under one checkpoint writer. Changing the worker count
+or deadline preserves the active session.
+
+For one full rebuild without a time limit, first let the active job stop at a
+checkpoint and confirm the launcher lock is free. Install both services,
+then create the request as the indexer user in the deployment directory.
+
+```bash
+sudo install -m 0644 deploy/systemd/osm-rangefind-{continuous,weekend}.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable osm-rangefind-continuous.service
+mkdir -p work/native-v1
+touch work/native-v1/continuous.request
+sudo systemctl start --no-block osm-rangefind-continuous.service
+tail -f logs/continuous.log
+```
+
+While the request exists, the weekend timer skips its run. The continuous
+service resumes on reboot and retries failures after five minutes. It removes
+the request on success, so subsequent boots skip it. To cancel, stop the
+continuous service and remove the request. Leave the weekend timer enabled.
 
 The host cleanup timer runs Friday at 23:00, before indexing. It takes the same
 launcher lock as the indexer and skips safely if maintenance is already active,
