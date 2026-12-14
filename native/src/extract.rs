@@ -1,0 +1,264 @@
+//! Bounded PBF scans. Only way anchors, selected geometry, municipal boundaries
+//! and interpolation tags survive a pass. Documents stream straight to gzip.
+use crate::{
+    documents::{self, Tags},
+    geometry::{self, Locality, Point, Relation},
+};
+use anyhow::{ensure, Context, Result};
+use flate2::{write::GzEncoder, Compression};
+use osmpbf::{BlobDecode, BlobReader, RelMemberType};
+use roaring::RoaringTreemap;
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
+// Match the portable reader’s multiplication order for PBF’s default
+// hundred-nanodegree grid. Centroids amplify even one ULP of input drift.
+fn coord(n: i64) -> f64 {
+    if n % 100 == 0 {
+        (n / 100) as f64 * (100. * 1e-9)
+    } else {
+        n as f64 * 1e-9
+    }
+}
+fn tags<'a>(items: impl Iterator<Item = (&'a str, &'a str)>) -> Tags {
+    items.map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+fn potential((k, _): (&str, &str)) -> bool {
+    k == "name" || k.starts_with("addr:") || crate::tags::CATEGORY_KEYS.contains(&k)
+}
+fn write(w: &mut impl Write, d: Value) -> Result<()> {
+    serde_json::to_writer(&mut *w, &d)?;
+    w.write_all(b"\n")?;
+    Ok(())
+}
+#[derive(Default)]
+struct Coords {
+    records: Vec<(i64, Point)>,
+}
+impl Coords {
+    fn get(&self, id: i64) -> Option<Point> {
+        self.records
+            .binary_search_by_key(&id, |r| r.0)
+            .ok()
+            .map(|i| self.records[i].1)
+    }
+}
+macro_rules! nodes {
+ ($group:expr, $node:ident, $body:block) => {
+ for $node in $group.dense_nodes() $body
+ for $node in $group.nodes() $body
+ }
+}
+pub fn extract(pbf: &Path, out: &Path) -> Result<u64> {
+    let original = pbf.metadata()?;
+    let mut relations = Vec::new();
+    let mut local = Locality::default();
+    let mut boundary = HashSet::new();
+    let mut ways = HashMap::new();
+    let mut used = RoaringTreemap::new();
+    let mut interpolation = RoaringTreemap::new();
+    let mut coords = Coords::default();
+    let mut addresses = HashMap::new();
+    let mut docs = 0;
+    let mut output = GzEncoder::new(
+        BufWriter::with_capacity(1024 * 1024, File::create_new(out)?),
+        Compression::fast(),
+    );
+    for pass in 1..=4 {
+        for blob in BlobReader::from_path(pbf)? {
+            crate::running()?;
+            let BlobDecode::OsmData(block) = blob?.decode()? else {
+                continue;
+            };
+            for group in block.groups() {
+                match pass {
+                    1 => {
+                        for rel in group.relations() {
+                            if !rel
+                                .tags()
+                                .any(|pair| pair == ("boundary", "administrative"))
+                            {
+                                continue;
+                            }
+                            let t = tags(rel.tags());
+                            let Some(name) = t.get("name").filter(|n| !n.is_empty()) else {
+                                continue;
+                            };
+                            let Some(level @ (7 | 8)) =
+                                t.get("admin_level").and_then(|s| s.parse::<u8>().ok())
+                            else {
+                                continue;
+                            };
+                            let mut r = Relation {
+                                name: name.clone(),
+                                level,
+                                members: vec![],
+                                labels: vec![],
+                            };
+                            for m in rel.members() {
+                                match (&m.member_type, m.role()?) {
+                                    (RelMemberType::Way, "outer" | "inner" | "") => {
+                                        boundary.insert(m.member_id);
+                                        r.members.push(m.member_id);
+                                    }
+                                    (RelMemberType::Node, "admin_centre" | "label") => {
+                                        r.labels.push(m.member_id)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !r.members.is_empty() {
+                                relations.push(r);
+                            }
+                        }
+                    }
+                    2 => {
+                        for way in group.ways() {
+                            let is_boundary = boundary.contains(&way.id());
+                            if !is_boundary && !way.tags().any(potential) {
+                                continue;
+                            }
+                            let t = tags(way.tags());
+                            if !is_boundary && !documents::searchable(&t) {
+                                continue;
+                            }
+                            let refs = way.refs().collect::<Vec<_>>();
+                            let range = t.contains_key("addr:interpolation");
+                            if is_boundary || range || documents::retain_geometry(&t, &refs) {
+                                for &id in &refs {
+                                    used.insert(id as u64);
+                                    if range {
+                                        interpolation.insert(id as u64);
+                                    }
+                                }
+                            } else if let Some(id) = refs.first() {
+                                used.insert(*id as u64);
+                            }
+                            if is_boundary {
+                                ways.insert(way.id(), refs);
+                            }
+                        }
+                    }
+                    3 => {
+                        nodes!(group, n, {
+                            let id = n.id();
+                            if used.contains(id as u64) {
+                                coords
+                                    .records
+                                    .push((id, (coord(n.nano_lat()), coord(n.nano_lon()))));
+                                if interpolation.contains(id as u64) {
+                                    addresses.insert(
+                                        id,
+                                        tags(n.tags().filter(|(k, _)| k.starts_with("addr:"))),
+                                    );
+                                }
+                            }
+                            if let Some(r) = n.tags().find_map(|(k, v)| {
+                                if k == "place" {
+                                    geometry::radius(v)
+                                } else {
+                                    None
+                                }
+                            }) {
+                                if let Some((_, s)) =
+                                    n.tags().find(|(k, v)| *k == "name" && !v.is_empty())
+                                {
+                                    local.add_place(
+                                        s.to_string(),
+                                        (coord(n.nano_lat()), coord(n.nano_lon())),
+                                        r,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    _ => {
+                        nodes!(group, n, {
+                            if n.tags().next().is_none() {
+                                continue;
+                            }
+                            if let Some(mut d) = documents::document(
+                                "node",
+                                n.id(),
+                                (coord(n.nano_lat()), coord(n.nano_lon())),
+                                &tags(n.tags()),
+                            ) {
+                                local.enrich(&mut d, Some(n.id()));
+                                write(&mut output, d)?;
+                                docs += 1;
+                            }
+                        });
+                        for way in group.ways() {
+                            if !way.tags().any(potential) {
+                                continue;
+                            }
+                            let t = tags(way.tags());
+                            if !documents::searchable(&t) {
+                                continue;
+                            }
+                            let refs = way.refs().collect::<Vec<_>>();
+                            let geom = documents::retain_geometry(&t, &refs);
+                            let range = t.contains_key("addr:interpolation");
+                            let pts: Vec<_> = refs
+                                .iter()
+                                .take(if geom || range { refs.len() } else { 1 })
+                                .map(|id| coords.get(*id))
+                                .collect();
+                            if let Some(Some(anchor)) = pts.first() {
+                                let shape = geom
+                                    .then(|| {
+                                        geometry::polygon(
+                                            &pts.iter().flatten().copied().collect::<Vec<_>>(),
+                                        )
+                                    })
+                                    .flatten();
+                                let center = shape.as_ref().map(|s| s.0).unwrap_or(*anchor);
+                                if let Some(mut d) =
+                                    documents::document("way", way.id(), center, &t)
+                                {
+                                    if let Some((_, g)) = shape {
+                                        d["geometry"] = g;
+                                    }
+                                    local.enrich(&mut d, None);
+                                    write(&mut output, d)?;
+                                    docs += 1;
+                                }
+                            }
+                            if range {
+                                for mut d in
+                                    documents::ranges(way.id(), &refs, &pts, &t, &addresses)
+                                {
+                                    local.enrich(&mut d, None);
+                                    write(&mut output, d)?;
+                                    docs += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if pass == 3 {
+            coords.records.sort_unstable_by_key(|p| p.0);
+            local.assemble(std::mem::take(&mut relations), &ways, |id| coords.get(id));
+            ways = HashMap::new();
+            used = RoaringTreemap::new();
+            interpolation = RoaringTreemap::new();
+        }
+    }
+    let now = pbf.metadata()?;
+    ensure!(
+        now.modified()? == original.modified()? && now.len() == original.len(),
+        "PBF changed while reading {}",
+        pbf.display()
+    );
+    ensure!(docs > 0, "empty OSM extract for {}", pbf.display());
+    let mut w = output.finish().context("finish corpus")?;
+    w.flush()?;
+    w.get_ref().sync_all()?;
+    Ok(docs)
+}

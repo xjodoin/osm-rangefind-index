@@ -2,3 +2,7 @@ node_modules/
 work/
 logs/
 .env
+
+/native/target/
+/native/*/target/
+/native/*/Cargo.lock

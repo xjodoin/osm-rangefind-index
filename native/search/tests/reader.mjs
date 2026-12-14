@@ -1,0 +1,95 @@
+// Test only. Run from native/search with `node tests/reader.mjs` after npm ci.
+// Optional positional arguments check GC coverage on larger generated shards.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import { createNodeSearch } from "rangefind/node";
+import { searchOsmQuery } from "rangefind/osm";
+import {
+  createProtections,
+  isProtectedObject,
+  protectSearchManifest,
+} from "../../../scripts/lib/r2_gc.mjs";
+
+async function checkGc(dir) {
+  const protections = createProtections();
+  const prefix = "shards/test/";
+  const read = async path => JSON.parse(readFileSync(join(dir, path.slice(prefix.length))));
+  await protectSearchManifest(prefix + "manifest.min.json", read, protections);
+  for (const path of readdirSync(dir, { recursive: true })) {
+    if (/\.bin(?:\.gz)?$/.test(path)) {
+      assert.ok(isProtectedObject(prefix + path, protections), "unprotected " + path);
+    }
+  }
+}
+for (const dir of process.argv.slice(2)) await checkGc(dir);
+
+const work = mkdtempSync(join(tmpdir(), "rf-native-reader-"));
+try {
+  const input = join(work, "places.gz");
+  const source = join(work, "index");
+  const rows = [
+    { name: "Montréal", aliases: ["Montreal"], category: "place", type: "city", population: 1500000 },
+    { name: "Café Rose", category: "amenity", type: "cafe", street: "Rue Barbier", house_number: "10",
+      city: "Montréal", postcode: "H3S 4C4", address: "10 Rue Barbier", address_search: "10 rue Barbier Montreal" },
+  ];
+  // Force branch directories, compressed postings, and category-cell routing.
+  for (let i = 0; i < 16500; i++) {
+    rows.push({ name: "Demo " + i, type: i % 3 ? "restaurant" : "bakery", category: "amenity" });
+  }
+  const docs = rows.map((row, i) => {
+    const lat = 45.5 + i * 0.00001;
+    const lon = -73.5;
+    return { id: "node/" + (i + 1), ...row, search_name: row.name, lat, lon, geo_lat: lat, geo_lon: lon };
+  });
+  writeFileSync(input, gzipSync(docs.map(row => JSON.stringify(row)).join("\n")));
+  execFileSync("cargo", ["run", "--release", "--example", "build", "--", input, source, join(work, "stats"), "32", "true"],
+    { cwd: new URL("../", import.meta.url), stdio: "inherit" });
+  await checkGc(source);
+  const manifest = JSON.parse(readFileSync(join(source, "manifest.min.json")));
+  assert.equal(manifest.meta.region, "example");
+  assert.equal(manifest.geo.fields.location.levels, 2);
+  assert.equal(manifest.features.geoCategoryCells, true);
+  assert.equal(manifest.features.geoCapsules, true);
+  const client = await createNodeSearch({ source });
+  const text = await client.search({ q: "cafe rose" });
+  assert.equal(text.results[0].id, "node/2");
+  assert.equal(text.results[0].postcode, "H3S 4C4");
+  const suggest = await client.suggest({ q: "mon" });
+  assert.equal(suggest.suggestions[0].text ?? suggest.suggestions[0].display, "Montreal");
+  const addr = await client.searchAddressAuthority({ q: "10 Rue Barbier" });
+  assert.equal(addr.results[0].id, "node/2");
+  const sorted = await client.search({ q: "", size: 5, sort: { field: "population", order: "desc" } });
+  assert.equal(sorted.results[0].name, "Montréal");
+  const near = { lat: 45.5, lon: -73.5 };
+  const filters = { facets: { type: ["restaurant"] } };
+  const nearby = await client.search({ q: "", geo: { near, sort: "distance" }, filters, size: 4 });
+  assert.deepEqual(nearby.results.map(row => row.id), ["node/4","node/5","node/7","node/8"]);
+  const osm = await searchOsmQuery(client, { q: "cafe", ...near, limit: 3 });
+  assert.equal(osm.results[0].id, "node/2");
+  const popular = await client.search({ q: "demo", filters, size: 10 });
+  assert.equal(popular.results.length, 10);
+  assert.ok(popular.results.every(row => row.type === "restaurant"));
+  const fresh = join(work, "fresh.gz");
+  const updated = join(work, "updated");
+  docs[1] = { ...docs[1], name: "Bistro Bleu", search_name: "Bistro Bleu" };
+  docs.push({ ...docs[0], id: "node/new", name: "Townsville", search_name: "Townsville", aliases: [] });
+  writeFileSync(fresh, gzipSync(docs.map(row => JSON.stringify(row)).join("\n")));
+  execFileSync("cargo", ["run", "--release", "--example", "update", "--",
+    source, input, fresh, updated, join(work, "stats", "scoring-stats.json")],
+    { cwd: new URL("../", import.meta.url), stdio: "inherit" });
+  await checkGc(updated);
+  const increment = await createNodeSearch({ source: updated });
+  const changed = await increment.search({ q: "bistro bleu" });
+  assert.equal(changed.results[0].id, "node/2");
+  assert.equal(changed.results[0].generation, 1);
+  const added = await increment.search({ q: "townsville" });
+  assert.equal(added.results[0].id, "node/new");
+  const removed = await increment.search({ q: "cafe rose" });
+  assert.equal(removed.results.length, 0);
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}

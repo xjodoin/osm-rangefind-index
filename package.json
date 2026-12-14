@@ -13,12 +13,13 @@
     "benchmark:acquisition": "node scripts/benchmark_acquisition_pipeline.mjs",
     "benchmark:roads": "node scripts/benchmark_road_index.mjs",
     "benchmark:roads:federated": "node scripts/benchmark_federated_road_index.mjs",
-    "update": "node scripts/update_index.mjs",
-    "update:roads": "node scripts/update_index.mjs --roads-only",
-    "update:dry": "node scripts/update_index.mjs --no-upload",
+    "build:native": "cargo build --release --locked --manifest-path native/Cargo.toml",
+    "update": "scripts/nightly.sh",
+    "update:roads": "scripts/nightly.sh --roads-only",
+    "update:dry": "scripts/nightly.sh --no-upload",
     "refresh:root-lexicon": "scripts/refresh_root_lexicon.sh",
     "gc:r2": "scripts/r2_gc.sh",
-    "status": "node scripts/update_index.mjs --status"
+    "status": "scripts/nightly.sh --status"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1090.0",

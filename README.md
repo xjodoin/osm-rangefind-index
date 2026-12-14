@@ -7,24 +7,32 @@ R2** — designed to run on a server that is only idle at night and on
 weekends. The same PBF pass also publishes static, range-addressed road graphs
 for client-only routing, travel-time matrices, and itinerary planning.
 
-Every run makes as much progress as fits before its deadline and stops
-cleanly; interrupted shard builds resume from rangefind's stage checkpoints
-on the next run. Only regions whose upstream OSM data changed are
-re-downloaded, re-extracted, rebuilt, and re-uploaded. Immutable packs are
-content-addressed and published directly through Cloudflare's S3 API.
+The scheduled job and R2 garbage collector run as a single Rust executable.
+It reads PBFs directly, imports address sources, builds road graphs, writes
+search shards and routing tables, publishes to R2 and refreshes the Canadian
+place list. It needs no Node, npm, Python, rclone or native addon at runtime.
+The systemd launcher loads the environment, sets scheduling priority and
+redirects logs before handing control to the executable.
 
 ## Setup
 
+Build with stable Rust and a C toolchain for bundled SQLite and libdeflate.
+The lockfile pins the Rangefind v0.6.1 reader and analysis code.
+
 ```sh
-npm install                       # installs the pinned Rangefind feature line
-cp .env.example .env              # fill in direct R2/S3 credentials
-chmod +x scripts/nightly.sh
-# edit regions.json — one entry per shard (Geofabrik path)
+cargo build --locked --release --manifest-path native/Cargo.toml
+mkdir -p work/native
+install -m 0755 native/target/release/osm-indexer work/native/osm-indexer.next
+mv work/native/osm-indexer.next work/native/osm-indexer
+cp -n .env.example .env
+chmod 600 .env
+# Fill in R2 credentials before publishing.
+scripts/nightly.sh --help
 ```
 
-Requires: Node ≥ 22 and disk ≈ the largest single region's PBF + corpus +
-built shard (steady state is far smaller — see Disk usage) (PBFs + JSONL +
-build temp + index). No external object-storage CLI is required.
+The launcher uses `OSM_INDEXER_BIN` when set, then the installed executable,
+then the local release build. A missing executable is an error. The former
+JavaScript implementation remains available as a development oracle.
 
 ## Optional address and postal authorities
 
@@ -83,51 +91,19 @@ throughput with deterministic synthetic country/subdivision overlap. Use
 `-- --jobs N --rows-per-job N --parallelism N --network-delay-ms N` to model a
 specific host or source profile.
 
-The normal updater runs downloads, isolated OSM place-extraction workers,
-isolated address-enrichment workers, regional road builders, and direct R2
-uploads as a bounded pipeline. Once the shared OSM place corpus exists,
-address enrichment and road construction for that region run independently,
-so a large OpenAddresses partition no longer delays the start of its route
-graphs. Weighted capacity uses PBF size plus address-partition bytes and record
-count: small regions overlap while country-scale enrichment and road graphs
-reserve additional lanes. Before starting a new CPU-heavy stage, Linux hosts
-check available memory and memory PSI; active work is never killed merely to
-admit more concurrency. Configure the hard lane count with
-`acquisitionConcurrency`, the number of regions allowed to flow between stages
-with `acquisitionPipelineWorkers`, optional worker heaps with
-`OSM_EXTRACT_HEAP_MB` and `ADDRESS_ENRICHMENT_HEAP_MB`, and pressure thresholds
-with `INDEX_PIPELINE_MIN_AVAILABLE_GIB` and `INDEX_PIPELINE_MAX_MEMORY_PSI`.
-Address enrichment keeps a per-region candidate cache
-(`data/address-candidates.jsonl.gz`, rangefind ≥ 0.5.1) keyed by the content
-hash of the region's address partition, not the provider's global snapshot
-id — so a weekly PBF refresh whose addresses did not change replays the
-cached civic candidates against the new OSM address keys instead of
-re-parsing and re-deduplicating every source row (~10x faster, byte-identical
-output). The cache survives post-upload cleanup — it is only useful to the
-next cycle — and costs an estimated 15–25 GB across the planet (536M civic
-candidates); set `ADDRESS_CANDIDATE_CACHE=0` to trade that disk back for
-time (cleanup then deletes any existing caches).
-Every stage logs its queue delay, elapsed time, weight, and active lane count.
-Disk reservations remain held through corpus compression, source deletion, and
-scratch cleanup. A region that cannot fit waits for active cleanup leases to
-release capacity instead of aborting the planet run; if no active lease can
-free space, the updater still fails closed. `INDEX_DISK_ADMISSION_POLL_MS`
-controls the wait probe interval.
-Completed regional road graphs publish through a serialized catalog lane, so
-they become discoverable immediately without mutable-catalog races.
-
-Run `npm run benchmark:acquisition` for real-PBF comparisons of sequential
-versus isolated parallel place extraction and sequential versus overlapping
-address enrichment/road extraction. It downloads Liechtenstein and Luxembourg,
-generates a deterministic address workload, uses the production workers, and
-removes all artifacts afterward. Set `ACQUISITION_BENCH_ADDRESS_ROWS` to scale
-the enrichment half of the benchmark.
+The native runner finishes one region at a time, sharing a downloaded PBF
+across all enabled profiles. Address workers and R2 transfers have bounded
+parallelism. The launcher defaults to `ADDRESS_CANDIDATE_CACHE=0` to avoid
+a second compressed copy of civic data. This trades some CPU for disk
+space. After a successful enrichment it retires that region's old candidate
+cache. Enable it explicitly on hosts with enough disk to retain it.
+See [native address imports](native/addresses/README.md) for details.
 
 ## Road indexes and itinerary planning
 
 `roadIndexes` in `regions.json` enables Rangefind's `rfroutegraph-v1` lane.
 For every configured profile, the updater reuses the region PBF while it is
-already local, extracts a turn-aware OSM road graph in an isolated process,
+already local, extracts a turn-aware OSM road graph in Rust,
 builds a CRP/MLD index, uploads its immutable packs, and only then publishes
 its `manifest.json`. The source graph, build-only node order, route index, and
 PBF are removed after a durable upload. R2 therefore retains only the files a
@@ -167,8 +143,9 @@ The route lane is incremental and resumable at region/profile boundaries:
 - the R2 collector reads the catalog and verifies each binary route root
   before marking old packs inside a live regional prefix for retirement.
 
-Run `npm run benchmark:roads` for a real-PBF end-to-end smoke benchmark. It
-downloads Liechtenstein into a temporary directory, exercises the production
+See [native roads](native/roads/README.md) for reader and route checks.
+The legacy `npm run benchmark:roads` is available for comparisons. It
+downloads Liechtenstein into a temporary directory, exercises the legacy
 extract/build worker, opens the result through positional file reads, and
 calculates a real route. Set `ROAD_BENCH_PBF_URL` to test another extract.
 
@@ -188,98 +165,36 @@ check, and short-id collisions are parent-qualified (`us-georgia` vs the
 country `georgia`). Re-run the generator to refresh the list — it
 HEAD-verifies every URL — or trim `regions.json` to a subset any time.
 
-## Initial bring-up
-
-The first runs are an **acquisition phase**: download, extract search and road
-artifacts, publish each completed road graph, then compress each region's
-corpus (PBFs are dropped immediately; footprint stays near
-the gzipped corpus total plus configured address-source partitions). Builds are gated
-until *all* regions have a corpus — otherwise each night's new arrivals
-would change the region set, regenerate the stats artifact, and invalidate
-every shard already built (`--partial` overrides the gate deliberately).
-Once acquisition completes, one stats pass runs, then shards build and
-publish region by region — every step deadline-aware and resumable. Each
-completed shard enters a bounded multi-lane R2 queue, so batched object PUTs
-and cleanup overlap the next shard build. Two shard uploads run concurrently
-by default (`R2_UPLOAD_LANES`) through one shared 16-request S3 pool
-(`R2_REQUEST_CONCURRENCY`); `R2_UPLOAD_QUEUE_DEPTH` bounds temporary disk. While
-the initial root manifest is incomplete, later runs reuse those acquired
-snapshots and resume building before checking Geofabrik again. Daily upstream
-refreshes start only after every initial shard has been published, so fresh
-source files cannot starve the first complete index.
-
-Acquisition uses `acquisitionConcurrency` weighted lanes, so downloads and
-normal-sized stages can overlap. With four lanes, an ordinary road builder
-uses two, a PBF at or above `largePbfBytes` (default 1 GiB) uses three, and a
-large address partition uses two. This leaves useful overlap without admitting
-two country-scale road graphs at once on the 31 GiB production host. Stats and
-shard builds remain sequential; each shard build already uses the configured
-CPU worker pool. `partitionReducerWorkers` is capped separately (default `8`) to saturate
-continent-scale reduction without tying it to scan parallelism. The shipped
-`codeStoreWorkerPreloadMaxBytes` is 3 GiB so large OSM filter stores use one
-shared sequential preload instead of per-worker random reads. Rangefind's OSM
-schema summarizes only the six high-value category, type, prominence,
-population, and coordinate columns; compact facet cells keep that shared set
-inside the preload budget. Direct R2
-uploads preserve packs-before-generation-manifests-before-root-
-manifest ordering for every shard.
-
-Rangefind streams completed `.jsonl.gz` corpora directly during scoring and
-full builds, so a planet stats pass no longer materializes every corpus at
-once. `INDEX_MIN_FREE_GIB` (default 24) preserves filesystem headroom; each
-active extraction also reserves a source-sized allowance, and acquisition
-pauses cleanly when the combined requirement cannot be met. Completed
-enrichment metadata is recovered after interruption, while failed partial
-outputs and SQLite scratch are removed automatically.
-
-Rough planet budget on a modern 12–16-core box: ~78 GiB of downloads
-(bandwidth-bound), a few hours of extraction, several hours for the stats
-pass, and on the order of 10–15 h of shard builds — i.e. **a weekend run
-plus a few nights**, all unattended. Disk must cover the compressed OSM and
-configured address-source corpora, the largest active extraction/build, and
-the bounded upload queue; the updater enforces the configured safety reserve.
-
-Adding a region later re-runs the stats pass (region set changed) and
-therefore rebuilds all shards — batch additions, and expect that cycle to
-take a weekend too.
-
 ## Manual runs
 
+Run from the project root. The executable accepts the same options as the
+launcher and expects credentials in the environment for publication.
+
 ```sh
-npm run update -- --no-upload          # build everything locally
-npm run update -- --deadline 06:15    # stop cleanly before the workday
-npm run update -- --regions quebec    # limit to one region
-npm run status                         # what's built / uploaded / pending
-npm run update:roads       # publish roads without touching search shards or scoring stats
-npm run gc:r2                          # dry-run manifest-aware R2 garbage collection
-npm run gc:r2 -- --apply              # track/delete objects after the grace period
-npm run refresh:root-lexicon           # stage a category-lexicon root refresh
-npm run refresh:root-lexicon -- --upload # conditionally publish it to R2
-node scripts/update_index.mjs --finalize-only --max-hours 8 # publish existing completed shards and routing
-node scripts/update_index.mjs --no-road-indexes # emergency: run only the place-search lane
+# Isolated subset. Use a test provider file or run without address sources.
+scripts/nightly.sh --no-upload --partial --regions monaco --work work-smoke
+scripts/nightly.sh --work work-smoke --status
+# Inspect an existing deployment without changing anything.
+scripts/nightly.sh --check-store
+# Complete scheduled publication, including R2 and Canada.
+scripts/nightly.sh --max-hours 47
+scripts/nightly.sh --status
+# Native maintenance commands.
+scripts/nightly.sh --roads-only
+scripts/nightly.sh --finalize-only
+scripts/refresh_root_lexicon.sh
+scripts/r2_gc.sh
 ```
 
-A region-scoped production run rebuilds only the selected regions but
-publishes them into the complete existing root; it never replaces the planet
-root with a one-shard manifest. `--partial` is the explicit isolated
-bring-up mode.
-
-Use `npm run update:roads` for the first road-index rollout after a
-search index is already complete. It bypasses address enrichment, search
-extraction, scoring stats, search builds, and the search root—even if the
-normal service command carries `--force-stats`. Later normal update cycles
-refresh a changed region's place and road indexes from the same PBF download.
-
-The root-lexicon refresh does not rebuild shards. Upload mode shares the
-indexer's process lock, requires every shard vocabulary to be readable, and
-uses conditional R2 writes so it aborts rather than overwriting a root that
-changed during the merge. Run it on the production host with the normal
-`R2_*` environment, never by copying files from `work/root-refresh` manually.
-
-`--finalize-only` is the recovery path after an interrupted root routing
-merge. It reuses existing scoring stats, built shard manifests, and
-checkpointed term/suggest sidecars; it does not download PBFs or build shard
-updates. Normal scheduled runs remain unchanged.
+An isolated subset still uses all configured boundaries when preparing spatial
+address partitions. With worldwide address sources enabled this can trigger a
+full import. For small tests use a separate configuration without those
+providers. `--no-upload` suppresses R2 writes but still changes local files.
+Use a separate work directory for tests. `--regions` without `--partial`
+requires a complete baseline for the rest of the configured shards.
+`--partial` cannot upload. `--finalize-only` requires complete native shards.
+The lexicon command stages updated roots under `work/root-refresh` using the
+retained native vocabularies. Add `--upload` to replace matching public roots.
 
 ## Scheduling (systemd)
 
@@ -307,112 +222,60 @@ The shared lock prevents manual and scheduled maintenance from overlapping.
 to `logs/indexing.log` by default; each service selects its own log file with
 `INDEX_LOG_FILE`.
 
-## Upgrading to Rangefind 0.6.0
+## Checkpoints, publication and disk use
 
-The next search update re-extracts regions with extraction schema 12 for
-municipal contours and rebuilds search shards with OSM schema 6 for compact
-display records and population ranking. Plan for a full search rebuild and
-upload across the scheduled windows. Road graph identity stays unchanged.
-Existing search indexes remain readable during rollout. Clients should treat
-empty display strings as optional and use the 0.6.0 runtime for name recovery.
+- The process takes the kernel launcher lock and an exclusive PID lock.
+  Use the same work directory for scheduled jobs. On a timeout or signal,
+  rerun the same command. Completed jobs, regions and profiles persist in
+  `work/native-v1/state.json` and provider journals. An interrupted build
+  stage can be repeated. A resumed acquisition uses its address snapshot
+  until it has completed all regions.
+- The first native run can reuse verified schema 3 provider partitions and
+  compatible global scoring statistics. It rebuilds the legacy regional
+  outputs once. Each region retains a compressed corpus and a pending
+  replacement until promotion. The old Node job must be stopped before
+  switching. Keep its configuration and provider directories intact.
+- Global scoring stays frozen until coverage changes or the document count
+  drifts past `statsDriftRatio`. Use `--force-stats` to refresh explicitly.
+  [Search updates](native/search/README.md) verify the base corpus and
+  compact when a generation or change threshold is exceeded. Duplicate
+  geo display records are disabled by default. Set `overrides.geoCapsules`
+  on a region to trade storage for fewer detail requests.
+- R2 receives content first, then manifests. The uploader checks existing
+  coverage, uses conditional root writes and retains the previous Canadian
+  list if a refresh fails. Local pruning keeps the corpus, ID maps,
+  manifests and private routing data for future deltas. `--keep-artifacts`
+  retains downloaded PBFs and build outputs. `INDEX_MIN_FREE_GIB` sets a
+  disk reserve for stage admission. Allow additional space for the largest
+  active region, external sorting, global routing and address imports.
+- `scripts/r2_gc.sh` previews retirement. The scheduled `--apply --grace-days 7`
+  mode remembers first sightings across successful scans. Only managed
+  immutable objects still unreachable after the grace period qualify.
+  It checks object identity and publication again before deleting a batch.
+  Retain `work/r2-gc-state.json`. A dry run does not advance it.
 
-## How incremental updates work
+## Validation
 
-| Step | Trigger | Cost when unchanged |
-|---|---|---|
-| PBF download | Geofabrik `Last-Modified` changed (once per acquisition cycle) | one HEAD request |
-| JSONL extract | PBF version changed | skipped |
-| road graph/index | PBF, profile, road options, or Rangefind route builder changed | none |
-| scoring stats | region set changed, corpus drift > `statsDriftRatio` (default 10%), or `--force-stats` | none |
-| shard update | corpus or stats changed | none |
-| upload | built fingerprint ≠ uploaded fingerprint | none |
+```sh
+cd native
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --release --locked -- -D warnings
+cargo test --workspace --release --locked
+cd ..
+# Optional reference reader and legacy regression suite, Node 22 or newer.
+npm ci
+npm test
+node native/search/tests/reader.mjs
+node native/tests/readers.mjs /path/to/reference/public/rangefind /path/to/native/public/rangefind
+```
 
-**Changed regions ship as generational deltas, not full rebuilds.** The
-fresh corpus is diffed against the snapshot the shard was built from; the
-added/changed documents build as a small `--update` generation against the
-same frozen stats artifact — proven identical to a full rebuild — so a
-typical nightly region refresh uploads kilobytes, not gigabytes, and leaves
-CDN caches for every existing pack intact. A **full rebuild** happens only
-when: the installed Rangefind builder version changes, the delta exceeds
-`maxDeltaRatio` (default 30%), pending deletions
-exceed `maxDeletedRatio` (default 0.5% — deltas cannot remove documents, so
-deleted places linger until the next full rebuild), the shard reaches
-`maxGenerations` (default 6), or the stats artifact was regenerated.
-
-Regenerating the stats artifact intentionally invalidates **all** shards
-(BM25 statistics are frozen corpus-wide so shard scores merge exactly);
-between regenerations, updated regions stay exactly comparable with
-untouched shards. Drift only shifts idf slightly, and 10% corpus growth is
-years of OSM edits for most regions.
-
-Within one acquisition cycle the first PBF a region downloads is frozen: a
-cycle resumed after a deadline or crash reuses that file (and the extractor
-checkpoints keyed to it) instead of restarting extraction because Geofabrik
-published a newer file overnight. The newer data waits for the next cycle.
-Downloads are checked against `Content-Length` and persisted to state as
-soon as they land.
-
-Fresh incremental corpora are compressed immediately as `*.pending.gz` while
-the previous compressed snapshot remains the delta base for the live shard.
-Compression runs in a child process as parallel 16 MiB gzip members (level 6,
-`CORPUS_GZIP_THREADS` threads, default half the cores capped at 8) — the
-same ratio as single-threaded gzip, ~6x faster; every reader uses Node's
-multi-member-aware `createGunzip`. The delta worker streams both gzip files
-directly, so a planet acquisition does not accumulate hundreds of gigabytes
-of plain JSONL. It indexes the snapshot in a typed-array hash table rather
-than a `Map`, whose 2^24-entry cap the largest shards (brazil ~67M docs)
-exceed. After the updated
-shard is safely uploaded, cleanup atomically promotes the pending corpus to the
-new snapshot and removes extractor stage files. An interrupted run therefore
-resumes from compressed artifacts without expanding the steady disk footprint.
-
-Builder identity and logical corpus identity are tracked separately. An
-encoding-only Rangefind upgrade forces correct shard rewrites while retaining
-unchanged root term/suggest routing artifacts.
-
-Publish ordering is reader-safe: shard packs upload before generation
-manifests, stable shard manifests publish last, and the root manifest uploads
-only after every built shard is fully durable.
-The updater accepts the legacy `--prune` flag but defers all remote deletions
-to `scripts/r2_gc.sh`. Local mirrors can be incomplete after a delta.
-A zero-document change carries forward confirmed uploads and sidecars.
-Pending corpus snapshots are promoted only for a matching published build.
-
-The weekly collector shares the launcher lock. It reads the live search root
-and each generation's compact and full manifests. Full manifests include
-doc-value, sorting, filter and facet pack tables omitted by compact manifests.
-Local copies are reused only when their MD5 matches the single-part R2 ETag.
-Live hot-list directories, checksum sidecars and segment files stay protected.
-Route graphs retain the referenced root, names, portals and all packs from
-the verified binary root. Unsupported or mismatched graphs keep their whole
-prefix. Failed reads, corrupt roots or a changed publication abort the scan.
-
-Only recognized content-addressed binaries under index prefixes are candidates.
-The first apply after upgrading records a new baseline in
-`work/r2-gc-state.json` scoped to the bucket and prefix. Deletion needs a
-second scan at least seven days later. A renewed reference clears the
-candidate. A changed ETag, modification time or size restarts the clock.
-`--grace-days` can extend the window for all objects and
-`ROAD_OBJECT_PRUNE_GRACE_DAYS` can extend it for roads.
-Dry runs do not change candidate state or R2.
-The weekly systemd timer runs Friday at 07:00 Montreal time. Every completed
-scan writes
-`work/r2-gc-last-report.json` plus `logs/r2-gc.log`.
-
-## Disk usage
-
-Only selective manifest/term data is downloaded for a missing routing
-sidecar. After each region publishes, local artifacts are reclaimed
-automatically (disable with `--keep-artifacts`):
-the PBF, road source/index, and extractor caches are deleted, the corpus JSONL is compressed
-(it is the next diff base and is streamed directly into stats/full builds), and the local
-index copy is gutted to manifests + generation id-maps (what future deltas
-need). Steady state per region ≈ the gzipped corpus — e.g. Luxembourg
-~17 MB on disk vs a 186 MB published index. Transient acquisition is bounded
-by weighted stage capacity and per-region disk reservations. Shards still
-build one at a time, while `R2_UPLOAD_LANES` shard uploads run concurrently
-and up to `R2_UPLOAD_QUEUE_DEPTH` completed shards can await cleanup. Size disk
-for the largest active build plus that bounded queue rather than the full corpus.
+The last command compares two builds using the same Monaco and Luxembourg
+extracts and matching regions. On a local two-region test without external
+addresses, 343,806 documents and six road graphs took 35.91 seconds in Rust
+and 71.99 seconds in the Node plus Rust builder. Public files excluding
+`_build` totaled 202,773,715 and 274,565,231 bytes respectively. All 29
+reader probes matched. These are single runs on a development machine.
+Worldwide throughput and storage also depend on address mix and host load.
 
 ## Serving
 
@@ -483,20 +346,11 @@ A complete root publication with all 13 Canadian shards and five minutes of
 budget remaining refreshes `canada/places-v1.json`. The main index can still
 publish if this optional step fails. Readers fall back to normal shard search
 if the compact file is unavailable. The refresh reads the compressed Canadian
-corpora, then uses Python 3 (standard library only) to add hospital sites from
+corpora, then reads hospital sites directly from
 [Québec's M02 facility directory](https://www.donneesquebec.ca/recherche/dataset/fichiers-cartographiques-m02-des-installations-et-etablissements).
 The original OSM and Québec attributions, data dates and the Québec license
 are recorded in the file. Keep both attributions visible to users.
 
-Build a local preview after regional cleanup with
-`node scripts/build_canada_places.mjs work work/ca.json` followed by
-`python3 scripts/add_quebec_hospitals.py work/ca.json work/places.json`.
 Rows contain the ID, display name, shard, latitude, longitude, type,
 population and city. The Rangefind OSM place lookup uses the last two fields
 to rank localities and resolve qualified hospital names.
-
-### Native weekly builds
-
-Use a Rangefind checkout with the native indexer sources and run `npm run build:indexer` there on the target platform. Install the matching Rangefind package and copy `rust/indexer/rangefind_indexer.node` to `work/native/rangefind_indexer.node`. The launcher detects this pair, checks the addon before starting and otherwise defaults to the portable implementation. Direct worker invocations can set `RANGEFIND_NATIVE_INDEXER` to an absolute addon path. Move the addon outside that directory between runs to disable automatic selection.
-
-The Rust extractor creates a compressed, private scratch file in each region's `roads/_native` directory. All profiles share it. A normal exit or worker error removes it, and a retry clears any interrupted scratch on entry. Preserve published fingerprints, the compressed snapshots and address partitions when recovering a run.

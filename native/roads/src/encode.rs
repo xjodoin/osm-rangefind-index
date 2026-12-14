@@ -1,0 +1,573 @@
+//! rfroutegraph-v1 codecs. Every object is an independently checksummed
+//! gzip member. The manifest is the final write, after all pack names exist.
+use crate::{
+    extract::{Graph, Point},
+    overlay::{bounds, Hierarchy, Layout},
+    profile::{classes, Tables},
+};
+use anyhow::{ensure, Result};
+use libdeflater::{CompressionLvl, Compressor};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+pub(crate) trait Binary {
+    fn v(&mut self, v: impl TryInto<u64>);
+    fn z(&mut self, v: i64);
+    fn string(&mut self, value: &str);
+    fn point_delta(&mut self, a: Point, b: Point);
+}
+impl Binary for Vec<u8> {
+    fn v(&mut self, v: impl TryInto<u64>) {
+        let mut v = v.try_into().ok().expect("unsigned column");
+        while v >= 128 {
+            self.push((v & 127) as u8 | 128);
+            v >>= 7
+        }
+        self.push(v as u8);
+    }
+    fn z(&mut self, v: i64) {
+        self.v(((v << 1) ^ (v >> 63)) as u64)
+    }
+    fn string(&mut self, value: &str) {
+        self.v(value.len());
+        self.extend(value.as_bytes())
+    }
+    fn point_delta(&mut self, a: Point, b: Point) {
+        self.z(a[0] as i64 - b[0] as i64);
+        self.z(a[1] as i64 - b[1] as i64)
+    }
+}
+fn gzip(compressor: &mut Compressor, data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = vec![0; compressor.gzip_compress_bound(data.len())];
+    let bytes = compressor
+        .gzip_compress(data, &mut out)
+        .map_err(|e| anyhow::anyhow!("gzip: {e}"))?;
+    out.truncate(bytes);
+    Ok(out)
+}
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn object(out: &Path, prefix: &str, bytes: &[u8], suffix: &str) -> Result<String> {
+    let file = format!("{prefix}.{}.bin{suffix}", &hash(bytes)[..24]);
+    fs::write(out.join(&file), bytes)?;
+    Ok(file)
+}
+struct Pointer {
+    index: usize,
+    offset: usize,
+    length: usize,
+    logical: usize,
+    digest: [u8; 32],
+}
+impl Pointer {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        bytes.v(self.index);
+        bytes.v(self.offset);
+        bytes.v(self.length);
+        bytes.v(self.logical);
+        bytes.extend(self.digest)
+    }
+}
+#[derive(Default)]
+struct Pack {
+    buffer: Vec<u8>,
+    index: usize,
+}
+struct Writer {
+    id: String,
+    dir: String,
+    path: PathBuf,
+    capacity: usize,
+    names: Vec<String>,
+    packs: [Pack; 2],
+}
+impl Writer {
+    fn new(out: &Path, id: String, dir: String, capacity: usize) -> Result<Self> {
+        let path = out.join(&dir);
+        fs::create_dir_all(&path)?;
+        Ok(Self {
+            id,
+            dir,
+            path,
+            capacity,
+            names: vec![],
+            packs: Default::default(),
+        })
+    }
+    fn flush(&mut self, stream: usize) -> Result<()> {
+        let pack = &mut self.packs[stream];
+        if !pack.buffer.is_empty() {
+            self.names[pack.index] = object(
+                &self.path,
+                &format!("{:04}", pack.index),
+                &pack.buffer,
+                ".gz",
+            )?;
+            pack.buffer.clear();
+        }
+        Ok(())
+    }
+    fn add(&mut self, c: &mut Compressor, stream: usize, raw: &[u8]) -> Result<Pointer> {
+        let compressed = gzip(c, raw)?;
+        if self.packs[stream].buffer.len() + compressed.len() > self.capacity {
+            self.flush(stream)?
+        }
+        let pack = &mut self.packs[stream];
+        if pack.buffer.is_empty() {
+            pack.index = self.names.len();
+            self.names.push(String::new())
+        }
+        let result = Pointer {
+            index: pack.index,
+            offset: pack.buffer.len(),
+            length: compressed.len(),
+            logical: raw.len(),
+            digest: Sha256::digest(&compressed).into(),
+        };
+        pack.buffer.extend(compressed);
+        Ok(result)
+    }
+    fn close(&mut self) -> Result<()> {
+        for i in 0..2 {
+            self.flush(i)?;
+            self.packs[i].buffer = vec![]
+        }
+        Ok(())
+    }
+}
+pub(crate) struct Bucket {
+    pub name: String,
+    pub rules: Vec<[u8; 3]>,
+    pub factors: Vec<u32>,
+    pub banned: Vec<bool>,
+}
+fn buckets(mode: &str, config: &Value, table: &Tables) -> Result<Vec<Bucket>> {
+    let mut result = vec![Bucket {
+        name: "base".to_owned(),
+        rules: vec![],
+        factors: vec![1000; classes(mode).len()],
+        banned: vec![false; table.turns.list.len()],
+    }];
+    for b in config["timeBuckets"].as_array().into_iter().flatten() {
+        let name = b["name"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing bucket name"))?
+            .to_owned();
+        let mut rules = vec![];
+        for rule in b["rules"].as_array().into_iter().flatten() {
+            let read = |f: &str| {
+                rule[f]
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| anyhow::anyhow!("Invalid {f} in bucket {name}"))
+            };
+            let row = [read("dayMask")?, read("startHour")?, read("endHour")?];
+            ensure!(
+                row[0] <= 127 && row[1] < 24 && row[2] <= 24,
+                "Invalid time bucket rule"
+            );
+            rules.push(row);
+        }
+        let mut factors = Vec::new();
+        for &(class, _) in classes(mode) {
+            let factor = b["classFactors"][class].as_f64().unwrap_or(1.);
+            ensure!(
+                (0.001..=1000.).contains(&factor),
+                "Invalid factor for {class}"
+            );
+            factors.push((factor * 1000.).round() as u32);
+        }
+        let banned = table
+            .turns
+            .list
+            .iter()
+            .map(|ban| {
+                !rules.is_empty()
+                    && rules.iter().all(|&[mask, start, end]| {
+                        u32::from(mask) & ban[0] == u32::from(mask)
+                            && start as u32 * 60 >= ban[1]
+                            && end as u32 * 60 <= ban[2]
+                    })
+            })
+            .collect();
+        result.push(Bucket {
+            name,
+            rules,
+            factors,
+            banned,
+        })
+    }
+    Ok(result)
+}
+
+fn width(delta: u32) -> usize {
+    if delta <= 255 {
+        1
+    } else if delta <= 65535 {
+        2
+    } else {
+        4
+    }
+}
+fn span(b: [i32; 4], d: usize) -> u32 {
+    (b[d + 2] as i64 - b[d] as i64) as u32
+}
+fn leaf(g: &Graph, l: &Layout, id: usize, b: [i32; 4]) -> (Vec<u8>, Vec<u8>) {
+    let range = l.leaves[id].clone();
+    let mut data = b"RFRC".to_vec();
+    data.v(14);
+    data.v(id);
+    data.v(range.start);
+    data.v(range.len());
+    data.z(b[0] as i64);
+    data.z(b[1] as i64);
+    let widths = [width(span(b, 0)), width(span(b, 1))];
+    data.extend(widths.map(|v| v as u8));
+    for d in 0..2 {
+        for p in &g.nodes[range.clone()] {
+            let delta = (p[d] as i64 - b[d] as i64) as u32;
+            data.extend(&delta.to_le_bytes()[..widths[d]])
+        }
+    }
+    data.v(l.range(id).len());
+    let mut polylines = Vec::new();
+    let mut geom_ids: HashMap<Vec<Point>, usize> = HashMap::new();
+    for node in range.clone() {
+        data.v(l.row[node + 1] - l.row[node]);
+        for &index in &l.edge_ids[l.row[node] as usize..l.row[node + 1] as usize] {
+            let e = &g.edges[index as usize];
+            let s = &g.segments[e.segment as usize];
+            let road = g.road(e);
+            let d = s.reverse as usize;
+            data.z(e.to as i64 - node as i64);
+            data.v(e.weight);
+            data.v(s.dm);
+            data.v(road.name);
+            data.v(road.class);
+            data.v(s.junction);
+            data.v(road.posted[d]);
+            data.v(road.cond);
+            data.v(e.sign);
+            data.v(road.limit);
+            data.v(e.ban);
+            data.v(road.toll);
+            data.v(road.panel[d]);
+            data.v(e.reach);
+            data.v(road.flags);
+            let lane = road.lane[d];
+            if lane == 0 {
+                data.v(0)
+            } else {
+                let values = &g.tables.lanes.list[lane as usize - 1];
+                data.v(values.len() / 2);
+                for &v in values {
+                    data.v(v)
+                }
+            }
+            if !range.contains(&(e.to as usize)) {
+                data.point_delta(g.nodes[e.to as usize], g.nodes[node])
+            }
+            let raw = g.points(s);
+            let reverse = g.nodes[e.to as usize] < g.nodes[node];
+            let reverse_raw = reverse != s.reverse;
+            let reversed;
+            let points = if reverse_raw {
+                reversed = raw.iter().rev().copied().collect::<Vec<_>>();
+                reversed.as_slice()
+            } else {
+                raw
+            };
+            let geom = if let Some(&existing) = geom_ids.get(points) {
+                existing
+            } else {
+                let i = geom_ids.len();
+                geom_ids.insert(points.to_vec(), i);
+                i
+            };
+            data.v(geom * 2 + usize::from(reverse))
+        }
+    }
+    polylines.resize(geom_ids.len(), Vec::new());
+    for (points, index) in geom_ids {
+        polylines[index] = points;
+    }
+    let mut geometry = b"RFRP".to_vec();
+    geometry.v(1);
+    geometry.v(id);
+    geometry.v(polylines.len());
+    let mut last = [0, 0];
+    for points in polylines {
+        geometry.v(points.len());
+        geometry.point_delta(points[0], last);
+        last = points[0];
+        for pair in points.windows(2) {
+            geometry.point_delta(pair[1], pair[0])
+        }
+    }
+    (data, geometry)
+}
+
+fn portals(out: &Path, g: &Graph, compressor: &mut Compressor) -> Result<(Value, usize)> {
+    let mut payload = vec![];
+    let mut directory = json!({});
+    let mut count = 0;
+    for (neighbor, entries) in &g.portals {
+        if entries.is_empty() {
+            continue;
+        }
+        let mut ids = b"RFPI2".to_vec();
+        let mut records = b"RFPR2".to_vec();
+        ids.v(entries.len());
+        records.v(entries.len());
+        let mut last_id = 0;
+        let mut last = [0, 0];
+        for &(id, pt) in entries {
+            ids.v(id - last_id);
+            records.v(id - last_id);
+            records.point_delta(pt, last);
+            last_id = id;
+            last = pt;
+        }
+        let mut append = |buf: &[u8]| -> Result<Value> {
+            let bytes = gzip(compressor, buf)?;
+            let pointer =
+                json!({"offset":payload.len(),"length":bytes.len(),"checksum":hash(&bytes)});
+            payload.extend(bytes);
+            Ok(pointer)
+        };
+        directory[neighbor] =
+            json!({"count":entries.len(),"ids":append(&ids)?,"records":append(&records)?});
+        count += entries.len();
+    }
+    let file = object(out, "portals", &payload, "")?;
+    Ok((
+        json!({"format":"rfrouteportals-v2","file":file,"neighbors":directory}),
+        count,
+    ))
+}
+
+fn encode_tables(data: &mut Vec<u8>, t: &Tables, buckets: &[Bucket]) {
+    data.v(t.speeds.list.len());
+    for rule in &t.speeds.list {
+        for &v in rule {
+            data.v(v)
+        }
+    }
+    data.v(t.signs.list.len());
+    for sign in &t.signs.list {
+        for s in sign {
+            data.string(s)
+        }
+    }
+    data.v(t.limits.list.len());
+    for set in &t.limits.list {
+        for &v in set {
+            data.v(v)
+        }
+    }
+    data.v(t.tolls.list.len());
+    for (cents, unit) in &t.tolls.list {
+        data.v(*cents);
+        data.string(unit)
+    }
+    data.v(t.panels.list.len());
+    for panel in &t.panels.list {
+        data.string(panel)
+    }
+    data.v(t.turns.list.len());
+    for ban in &t.turns.list {
+        for &v in ban {
+            data.v(v)
+        }
+    }
+    data.v(buckets.len());
+    for bucket in buckets {
+        data.string(&bucket.name);
+        data.v(bucket.rules.len());
+        for rule in &bucket.rules {
+            data.extend(rule)
+        }
+        data.v(bucket.factors.len());
+        for &v in &bucket.factors {
+            data.v(v)
+        }
+    }
+}
+fn source_hash(g: &Graph) -> String {
+    let mut hash = Sha256::new();
+    for p in &g.nodes {
+        hash.update(p[0].to_le_bytes())
+    }
+    for e in &g.edges {
+        hash.update(e.from.to_le_bytes())
+    }
+    for e in &g.edges {
+        hash.update(e.weight.to_le_bytes())
+    }
+    format!("{:x}", hash.finalize())
+}
+
+pub(crate) fn write(
+    out: &Path,
+    mut g: Graph,
+    mode: &str,
+    config: &Value,
+    pbf_bytes: u64,
+) -> Result<Value> {
+    let option =
+        |key: &str, default: usize| config[key].as_u64().unwrap_or(default as u64) as usize;
+    let size = option("leafNodes", 1280).max(64);
+    let fanout = option("fanout", 8).clamp(2, 65536);
+    let top = option("topMaxCells", 8).max(2);
+    let pack_size = option("packBytes", 2 * 1024 * 1024).max(64 * 1024);
+    let pbf_part = option("targetPbfBytesPerShard", 512 * 1024 * 1024).max(1);
+    let estimated = (pbf_bytes as usize)
+        .div_ceil(pbf_part)
+        .min(option("maxShards", 8));
+    let source = source_hash(&g);
+    let layout = Layout::new(&mut g, size, fanout, top);
+    let buckets = buckets(mode, config, &g.tables)?;
+    let shard_count = option("shards", estimated).clamp(1, layout.top_cells());
+    let mut writers = Vec::new();
+    for i in 0..shard_count {
+        let (id, dir) = if shard_count == 1 {
+            ("all".to_owned(), "objects".to_owned())
+        } else {
+            (format!("shard-{i:02}"), format!("shards/{i:02}"))
+        };
+        writers.push(Writer::new(out, id, dir, pack_size)?)
+    }
+    writers.push(Writer::new(out, "__top".into(), "top".into(), pack_size)?);
+    let mut c = Compressor::new(CompressionLvl::new(9).unwrap());
+    let top_width = *layout.widths.last().unwrap();
+    let shard = |leaf: usize| leaf / top_width * shard_count / layout.top_cells();
+    let mut directory = Vec::new();
+    directory.v(layout.leaves.len());
+    for (id, range) in layout.leaves.iter().enumerate() {
+        let b = bounds(g.nodes[range.clone()].iter().copied());
+        let (data, geometry) = leaf(&g, &layout, id, b);
+        let w = &mut writers[shard(id)];
+        directory.v(range.start);
+        directory.v(range.len());
+        for d in 0..2 {
+            directory.z(b[d] as i64);
+            directory.v(span(b, d))
+        }
+        directory.v(shard(id));
+        w.add(&mut c, 0, &data)?.encode(&mut directory);
+        w.add(&mut c, 1, &geometry)?.encode(&mut directory);
+    }
+
+    // Overlays need the directed topology and physical limits only. Free
+    // shape points and lane dictionaries before allocating shortcut tables.
+    drop(std::mem::take(&mut g.geometry));
+    drop(std::mem::take(&mut g.tables.lanes));
+    let mut levels: Vec<Vec<Vec<Pointer>>> = layout
+        .widths
+        .iter()
+        .skip(1)
+        .map(|&width| {
+            (0..layout.leaves.len().div_ceil(width))
+                .map(|_| vec![])
+                .collect()
+        })
+        .collect();
+    let mut top_cells: Vec<Vec<_>> = (0..layout.top_cells()).map(|_| vec![]).collect();
+    let mut locals = vec![0; g.nodes.len()];
+    // Shortcut paths may combine physical limits into new table entries.
+    let mut limits = std::mem::take(&mut g.tables.limits);
+    for bucket in &buckets {
+        let mut h = Hierarchy {
+            g: &g,
+            layout: &layout,
+            bucket,
+            limits: &mut limits,
+            locals: &mut locals,
+        };
+        for (i, pointers) in top_cells.iter_mut().enumerate() {
+            let w = &mut writers[shard(i * top_width)];
+            let slice = h.slice(i, |level, id, data| {
+                levels[level - 1][id].push(w.add(&mut c, 0, &data)?);
+                Ok(())
+            })?;
+            pointers.push(writers[shard_count].add(&mut c, 0, &slice)?);
+        }
+    }
+    g.tables.limits = limits;
+    directory.v(levels.len());
+    let write_row =
+        |directory: &mut Vec<u8>, first: usize, width: usize, pointers: Vec<Pointer>, top: bool| {
+            directory.v(first);
+            directory.v(width.min(layout.leaves.len() - first));
+            if !top {
+                directory.v(shard(first))
+            }
+            for pointer in pointers {
+                pointer.encode(directory)
+            }
+        };
+    // Regular overlay levels have explicit shard ids. Top slices all live
+    // in the final shard and use global target node ids.
+    for (offset, entries) in levels.into_iter().enumerate() {
+        let width = layout.widths[offset + 1];
+        directory.v(entries.len());
+        for (i, pointers) in entries.into_iter().enumerate() {
+            write_row(&mut directory, i * width, width, pointers, false)
+        }
+    }
+    directory.v(1);
+    directory.v(shard_count);
+    directory.v(top_cells.len());
+    for (i, pointers) in top_cells.into_iter().enumerate() {
+        write_row(&mut directory, i * top_width, top_width, pointers, true)
+    }
+
+    let mut root = b"RFRT".to_vec();
+    root.v(12);
+    root.string("rfroutegraph-v1");
+    root.string(&source);
+    root.v(g.nodes.len());
+    root.v(g.edges.len());
+    let fanouts = vec![fanout; layout.widths.len() - 1];
+    root.v(fanouts.len());
+    for &w in &fanouts {
+        root.v(w)
+    }
+    root.string(mode);
+    root.v(classes(mode).len());
+    for &(name, _) in classes(mode) {
+        root.string(name)
+    }
+    encode_tables(&mut root, &g.tables, &buckets);
+    root.v(writers.len());
+    for w in &mut writers {
+        w.close()?;
+        root.string(&w.id);
+        root.string(&w.dir);
+        root.v(w.names.len());
+        for file in &w.names {
+            root.string(file)
+        }
+    }
+    root.extend(directory);
+    g.tables.names.list.insert(0, String::new());
+    let names = gzip(&mut c, &serde_json::to_vec(&g.tables.names.list)?)?;
+    root.string(&object(out, "names", &names, ".gz")?);
+    let root_file = object(out, "root", &gzip(&mut c, &root)?, ".gz")?;
+    let (portals, count) = portals(out, &g, &mut c)?;
+    let rules:Vec<_>=g.tables.speeds.list.iter().map(|v|json!({"speedKmh":v[0],"days":v[1],"startMinute":v[2],"endMinute":v[3],"monthStart":v[4],"monthEnd":v[5]})).collect();
+    let manifest = json!({"format":"rfroutegraph-v1","root":root_file,"profile":mode,"condRules":rules,
+       "nodes":g.nodes.len(),"edges":g.edges.len(),"leaves":layout.leaves.len(),"levels":fanouts,
+       "buckets":buckets.iter().map(|b|&b.name).collect::<Vec<_>>(),"shards":shard_count,"portals":portals,"portalCandidates":count});
+    fs::write(
+        out.join("manifest.json.partial"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    fs::rename(out.join("manifest.json.partial"), out.join("manifest.json"))?;
+    Ok(manifest)
+}

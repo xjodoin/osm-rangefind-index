@@ -1,0 +1,213 @@
+//! Content-addressed pack and directory writers for the Rangefind wire format.
+use anyhow::{ensure, Result};
+use libdeflater::{CompressionLvl, Compressor};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+};
+
+pub trait Encode {
+    fn var(&mut self, n: usize);
+    fn seq(&mut self, ns: &[usize]) {
+        for &n in ns {
+            self.var(n);
+        }
+    }
+    fn text(&mut self, s: &str);
+    fn zig(&mut self, n: i32) {
+        self.var(((n << 1) ^ (n >> 31)) as u32 as usize);
+    }
+}
+impl Encode for Vec<u8> {
+    fn var(&mut self, mut n: usize) {
+        while n >= 128 {
+            self.push((n as u8) | 128);
+            n >>= 7;
+        }
+        self.push(n as u8)
+    }
+    fn text(&mut self, s: &str) {
+        self.var(s.len());
+        self.extend(s.as_bytes());
+    }
+}
+pub fn compressed(buf: &[u8]) -> Vec<u8> {
+    thread_local! {static ZIP:std::cell::RefCell<Compressor>=std::cell::RefCell::new(Compressor::new(CompressionLvl::new(6).unwrap()));}
+    ZIP.with(|enc| {
+        let mut enc = enc.borrow_mut();
+        let mut out = vec![0; enc.gzip_compress_bound(buf.len())];
+        let n = enc.gzip_compress(buf, &mut out).expect("compress bound");
+        out.truncate(n);
+        out
+    })
+}
+pub fn object(base: &Path, name: &str, b: &[u8]) -> Result<(String, String, usize)> {
+    let data = compressed(b);
+    let digest = hex::encode(Sha256::digest(&data));
+    let file = format!("{name}.{}.bin.gz", &digest[..24]);
+    let path = base.join(&file);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, &data)?;
+    Ok((file, digest, data.len()))
+}
+pub struct Packs {
+    dir: PathBuf,
+    limit: usize,
+    used: usize,
+    hash: Sha256,
+    current: Option<BufWriter<File>>,
+    table: Vec<String>,
+}
+#[derive(Debug, Clone)]
+pub struct Ptr {
+    pub pack: usize,
+    pub start: usize,
+    pub len: usize,
+    pub raw: usize,
+    pub hash: [u8; 32],
+}
+impl Ptr {
+    pub fn encode(&self, b: &mut Vec<u8>, physical: bool) {
+        b.seq(&[self.pack, self.start, self.len]);
+        if physical {
+            b.var(self.len)
+        }
+        b.var(self.raw);
+        b.text("sha256");
+        b.text(&hex::encode(self.hash))
+    }
+}
+impl Packs {
+    pub fn new(dir: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            limit: 128 * 1024 * 1024,
+            used: 0,
+            hash: Sha256::new(),
+            current: None,
+            table: Vec::new(),
+        })
+    }
+    fn flush(&mut self) -> Result<()> {
+        if let Some(mut writer) = self.current.take() {
+            writer.flush()?;
+            drop(writer);
+            let digest = hex::encode(self.hash.finalize_reset());
+            let name = format!("{:04}.{}.bin.gz", self.table.len(), &digest[..24]);
+            fs::rename(self.dir.join(".writing"), self.dir.join(&name))?;
+            self.table.push(name);
+            self.used = 0;
+        }
+        Ok(())
+    }
+    pub fn append(&mut self, b: &[u8]) -> Result<Ptr> {
+        let data = compressed(b);
+        if self.used + data.len() > self.limit {
+            self.flush()?;
+        }
+        if self.current.is_none() {
+            self.current = Some(BufWriter::with_capacity(
+                256 * 1024,
+                File::create(self.dir.join(".writing"))?,
+            ));
+        }
+        self.current.as_mut().unwrap().write_all(&data)?;
+        self.hash.update(&data);
+        let ptr = Ptr {
+            pack: self.table.len(),
+            start: self.used,
+            len: data.len(),
+            raw: b.len(),
+            hash: Sha256::digest(&data).into(),
+        };
+        self.used += data.len();
+        Ok(ptr)
+    }
+    pub fn finish(mut self) -> Result<Vec<String>> {
+        self.flush()?;
+        Ok(self.table)
+    }
+}
+
+pub struct Directory {
+    dir: PathBuf,
+    packs: Packs,
+    entries: usize,
+    pages: Vec<u8>,
+    page_count: usize,
+    first: String,
+    last: String,
+    rows: usize,
+    page: Vec<u8>,
+}
+impl Directory {
+    pub fn new(dir: PathBuf) -> Result<Self> {
+        Ok(Self {
+            packs: Packs::new(dir.join("packs"))?,
+            dir,
+            entries: 0,
+            pages: Vec::new(),
+            page_count: 0,
+            first: String::new(),
+            last: String::new(),
+            rows: 0,
+            page: Vec::new(),
+        })
+    }
+    pub fn insert(&mut self, key: &str, bytes: &[u8]) -> Result<Ptr> {
+        ensure!(
+            !key.is_empty() && self.last.encode_utf16().cmp(key.encode_utf16()).is_lt(),
+            "unordered directory entry {key}"
+        );
+        if self.rows == 0 {
+            self.first = key.to_string();
+        }
+        self.last = key.to_string();
+        let ptr = self.packs.append(bytes)?;
+        self.page.var(0);
+        self.page.text(key);
+        ptr.encode(&mut self.page, false);
+        self.entries += 1;
+        self.rows += 1;
+        if self.page.len() >= 64000 {
+            self.flush()?;
+        }
+        Ok(ptr)
+    }
+    fn flush(&mut self) -> Result<()> {
+        if self.rows == 0 {
+            return Ok(());
+        }
+        let mut b = b"RFDP".to_vec();
+        b.seq(&[2, self.rows]);
+        b.append(&mut self.page);
+        let (file, _, _) = object(
+            &self.dir.join("directory-pages"),
+            &format!("{:04}", self.page_count),
+            &b,
+        )?;
+        self.pages.text(&self.first);
+        self.pages.text(&self.last);
+        self.pages.text(&file);
+        self.pages.seq(&[self.rows, b.len()]);
+        self.page_count += 1;
+        self.rows = 0;
+        Ok(())
+    }
+    pub fn finish(mut self) -> Result<Value> {
+        self.flush()?;
+        let mut b = b"RFDR".to_vec();
+        // An empty Bloom filter means exact lookup in the sorted pages.
+        b.seq(&[2, self.entries, self.page_count, 0, 0, 0]);
+        b.append(&mut self.pages);
+        let (name, digest, size) = object(&self.dir, "directory-root", &b)?;
+        let dir = self.dir.file_name().unwrap().to_string_lossy();
+        Ok(
+            json!({"format":"rfdir-v2","version":2,"root":format!("{dir}/{name}"),"root_hash":digest,"root_bytes":size,"pages":format!("{dir}/directory-pages/"),"pack_table":self.packs.finish()?,"immutable":true,"entries":self.entries,"page_files":self.page_count}),
+        )
+    }
+}

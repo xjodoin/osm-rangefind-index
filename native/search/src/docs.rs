@@ -1,0 +1,448 @@
+use crate::analysis::strings;
+use crate::binary::{object, Directory, Encode, Packs, Ptr};
+use anyhow::{Context, Result};
+use flate2::{write::GzEncoder, Compression};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::Path,
+};
+
+const CHUNK: usize = 2048;
+const FACETS: [&str; 17] = [
+    "category",
+    "type",
+    "brand",
+    "cuisine",
+    "wheelchair",
+    "toilets_wheelchair",
+    "internet_access",
+    "outdoor_seating",
+    "takeaway",
+    "delivery",
+    "drive_through",
+    "reservation",
+    "payment_cash",
+    "payment_cards",
+    "payment_contactless",
+    "fee",
+    "access",
+];
+const NUMBERS: [&str; 4] = ["population", "prominence", "location.lat", "location.lon"];
+const NUMBER_KEYS: [&str; 4] = ["population", "prominence", "geo_lat", "geo_lon"];
+const DISPLAY: &[&str] = &[
+    "name",
+    "address",
+    "house_number",
+    "street",
+    "unit",
+    "suburb",
+    "city",
+    "district",
+    "state",
+    "postcode",
+    "country",
+    "url",
+    "source",
+    "category",
+    "type",
+    "lat",
+    "lon",
+    "bbox",
+    "address_count",
+    "sample_count",
+    "population",
+    "prominence",
+    "details",
+    "geometry",
+    "_address_range_start",
+    "_address_range_end",
+    "_address_range_step",
+    "_address_range_geometry",
+    "_address_range_kind",
+    "_address_range_inclusion",
+];
+
+pub fn payload(doc: &Value, index: u32) -> Result<Value> {
+    let id = doc["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("missing place identifier")?;
+    let mut display = json!({"id":id,"index":index});
+    for &field in DISPLAY {
+        if let Some(v) = doc.get(field).filter(|v| !v.is_null() && **v != "") {
+            display[field] = v.clone();
+        }
+    }
+    display["title"] = json!(doc["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id));
+    if display["url"].is_null() {
+        display["url"] = json!("");
+    }
+    Ok(display)
+}
+
+pub struct Docs {
+    rows: Packs,
+    ids: GzEncoder<BufWriter<File>>,
+    pointers: BufWriter<File>,
+}
+impl Docs {
+    pub fn new(dir: &Path) -> Result<Self> {
+        let rows = Packs::new(dir.join("docs/packs"))?;
+        let ids = GzEncoder::new(
+            BufWriter::new(File::create(dir.join("docs/id-map.jsonl.gz"))?),
+            Compression::fast(),
+        );
+        let pointers = BufWriter::new(File::create(dir.join("_build/pointers"))?);
+        Ok(Self {
+            rows,
+            ids,
+            pointers,
+        })
+    }
+    pub fn add(&mut self, doc: &Value, index: u32) -> Result<()> {
+        serde_json::to_writer(&mut self.ids, &(&doc["id"], index))?;
+        self.ids.write_all(b"\n")?;
+        let p = self.rows.append(&serde_json::to_vec(doc)?)?;
+        let mut raw = [0; 46];
+        raw[..2].copy_from_slice(&u16::try_from(p.pack)?.to_le_bytes());
+        for (i, v) in [p.start, p.len, p.raw].into_iter().enumerate() {
+            raw[2 + 4 * i..6 + 4 * i].copy_from_slice(&u32::try_from(v)?.to_le_bytes());
+        }
+        raw[14..].copy_from_slice(&p.hash);
+        self.pointers.write_all(&raw)?;
+        Ok(())
+    }
+    pub fn finish(mut self, dir: &Path, total: u32) -> Result<Value> {
+        let table = self.rows.finish()?;
+        self.ids.finish()?.flush()?;
+        self.pointers.flush()?;
+        drop(self.pointers);
+        let mut header = b"RFPD".to_vec();
+        header.seq(&[1, total as usize, 2, 4, 4, 4, 32, 46]);
+        let parent = dir.join("docs/pointers");
+        fs::create_dir_all(&parent)?;
+        let tmp = parent.join(".writing");
+        let mut file = File::create(&tmp)?;
+        file.write_all(&header)?;
+        let path = dir.join("_build/pointers");
+        let mut input = File::open(&path)?;
+        let mut sha = Sha256::new();
+        sha.update(&header);
+        let mut buf = vec![0; 1024 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut input, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            sha.update(&buf[..n]);
+        }
+        drop(input);
+        fs::remove_file(path)?;
+        file.flush()?;
+        drop(file);
+        let digest = hex::encode(sha.finalize());
+        let name = format!("docs/pointers/0000.{}.bin.gz", &digest[..24]);
+        fs::rename(tmp, dir.join(&name))?;
+        Ok(
+            json!({"storage":"range-pack-v1","compression":"gzip-member","packs":table.len(),"pointers":{"format":"rfdocptr-v1","version":1,"count":total,"checksum_bytes":32,"recordBytes":46,"widths":{"pack":2,"offset":4,"length":4,"logicalLength":4},"dataOffset":header.len(),"file":name,"order":"doc-id","content_hash":digest,"immutable":true,"bytes":header.len()+total as usize*46,"pack_table":table}}),
+        )
+    }
+}
+
+#[derive(Default)]
+struct Facet {
+    lookup: HashMap<String, u32>,
+    values: Vec<(String, u32)>,
+    offsets: Vec<u32>,
+    data: Vec<u8>,
+    summary: Vec<u32>,
+}
+impl Facet {
+    fn add(&mut self, v: &Value) -> Option<u16> {
+        self.offsets.push(self.data.len() as u32);
+        let mut codes = vec![];
+        for val in strings(v) {
+            let code = if let Some(&code) = self.lookup.get(val) {
+                code
+            } else {
+                let code = self.values.len() as u32 + 1;
+                self.lookup.insert(val.into(), code);
+                self.values.push((val.into(), 0));
+                code
+            };
+            codes.push(code);
+        }
+        codes.sort_unstable();
+        codes.dedup();
+        let scalar = match codes.as_slice() {
+            [] => Some(0),
+            [code] => u16::try_from(*code).ok(),
+            _ => None,
+        };
+        self.data.var(codes.len());
+        let mut prev = 0;
+        for code in codes {
+            self.data.var((code - prev) as usize);
+            prev = code;
+            self.values[code as usize - 1].1 += 1;
+            let word = code as usize / 32;
+            if word < 64 {
+                if self.summary.len() <= word {
+                    self.summary.resize(word + 1, 0);
+                }
+                self.summary[word] |= 1 << (code % 32);
+            }
+        }
+        scalar
+    }
+    fn words(&self) -> usize {
+        self.values.len() / 32 + 1
+    }
+}
+struct Chunk {
+    ptr: Ptr,
+    width: u8,
+    range: Option<(f64, f64)>,
+    words: Vec<u32>,
+}
+fn width(n: usize) -> u8 {
+    if n <= 255 {
+        1
+    } else if n <= 65535 {
+        2
+    } else {
+        4
+    }
+}
+fn bitmap(out: &mut Vec<u8>, chunks: &[Chunk], present: impl Fn(&Chunk) -> bool) {
+    for group in chunks.chunks(8) {
+        let mut byte = 0;
+        for (i, c) in group.iter().enumerate() {
+            if present(c) {
+                byte |= 1 << i;
+            }
+        }
+        out.push(byte);
+    }
+}
+pub struct Columns {
+    facets: [Facet; 17],
+    numbers: [Vec<f64>; 4],
+    packs: Packs,
+    chunks: [Vec<Chunk>; 21],
+    start: usize,
+    sorted: crate::sorted::NumericSort,
+}
+impl Columns {
+    pub fn new(dir: &Path, scratch: &Path) -> Result<Self> {
+        Ok(Self {
+            sorted: crate::sorted::NumericSort::new(scratch)?,
+            facets: Default::default(),
+            numbers: Default::default(),
+            packs: Packs::new(dir.join("doc-values/packs"))?,
+            chunks: Default::default(),
+            start: 0,
+        })
+    }
+    pub fn add(
+        &mut self,
+        doc: &Value,
+        index: u32,
+        filters: &mut crate::filters::Filters,
+    ) -> Result<()> {
+        let mut codes = [None; 2];
+        for (i, &key) in FACETS.iter().enumerate() {
+            let scalar = self.facets[i].add(if i < 2 {
+                &doc[key]
+            } else {
+                &doc["details"][key]
+            });
+            if i < 2 {
+                codes[i] = scalar;
+            }
+        }
+        filters.add(codes);
+        for (i, &key) in NUMBER_KEYS.iter().enumerate() {
+            let n = doc[key]
+                .as_f64()
+                .or_else(|| doc[key].as_str().and_then(|s| s.parse::<f64>().ok()))
+                .filter(|n| n.is_finite())
+                .unwrap_or(f64::NAN);
+            let n = if i == 0 { n.round() } else { n };
+            self.numbers[i].push(n);
+            self.sorted.add(index, i, n)?;
+        }
+        if self.numbers[0].len() == CHUNK {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        let count = self.numbers[0].len();
+        if count == 0 {
+            return Ok(());
+        }
+        for (i, &key) in FACETS.iter().enumerate() {
+            let f = &mut self.facets[i];
+            let mut b = b"RFVB".to_vec();
+            b.var(2);
+            b.text(key);
+            let w = width(f.data.len());
+            b.extend([1, 1, w]);
+            b.seq(&[f.words(), 1, self.start, count]);
+            b.extend(0f64.to_le_bytes());
+            f.offsets.push(f.data.len() as u32);
+            for n in f.offsets.drain(..) {
+                b.extend(&n.to_le_bytes()[..w as usize]);
+            }
+            b.append(&mut f.data);
+            let ptr = self.packs.append(&b)?;
+            self.chunks[i].push(Chunk {
+                ptr,
+                width: w,
+                range: None,
+                words: std::mem::take(&mut f.summary),
+            });
+        }
+        for (i, &key) in NUMBERS.iter().enumerate() {
+            let nums = &mut self.numbers[i];
+            let min = nums.iter().copied().fold(f64::NAN, f64::min);
+            let max = nums.iter().copied().fold(f64::NAN, f64::max);
+            let int = i == 0 && (max - min < u32::MAX as f64 || min.is_nan());
+            let w = if int {
+                width((max - min) as usize + 1)
+            } else {
+                8
+            };
+            let mut b = b"RFVB".to_vec();
+            b.var(2);
+            b.text(key);
+            b.extend([2, if int { 2 } else { 5 }, w]);
+            b.seq(&[0, 0, self.start, count]);
+            b.extend((if int && min.is_finite() { min } else { 0. }).to_le_bytes());
+            for n in nums.drain(..) {
+                if int {
+                    b.extend(&((n - min + 1.) as u32).to_le_bytes()[..w as usize]);
+                } else {
+                    b.extend(n.to_le_bytes());
+                }
+            }
+            let ptr = self.packs.append(&b)?;
+            self.chunks[FACETS.len() + i].push(Chunk {
+                ptr,
+                width: w,
+                range: min.is_finite().then_some((min, max)),
+                words: vec![],
+            });
+        }
+        self.start += count;
+        Ok(())
+    }
+    pub fn finish(mut self, dir: &Path, manifest: &mut Value) -> Result<()> {
+        self.flush()?;
+        let packs = self.packs.finish()?;
+        self.sorted.finish(dir, manifest)?;
+        let mut checksums = Vec::new();
+        for chunk in self.chunks.iter().flatten() {
+            checksums.extend(chunk.ptr.hash);
+        }
+        let digest = hex::encode(Sha256::digest(&checksums));
+        let rows = format!("doc-values/checksums.{}.bin", &digest[..24]);
+        fs::write(dir.join(&rows), checksums)?;
+        let mut bytes = b"RFVM".to_vec();
+        bytes.seq(&[1, CHUNK, CHUNK, self.start]);
+        for s in [
+            "range-pack-v1",
+            "gzip-member",
+            "rfdocvalues-v1",
+            &rows,
+            "sha256",
+        ] {
+            bytes.text(s);
+        }
+        bytes.var(packs.len());
+        for file in &packs {
+            bytes.text(file);
+        }
+        bytes.var(self.chunks.len());
+        for (i, &name) in FACETS.iter().chain(NUMBERS.iter()).enumerate() {
+            bytes.text(name);
+            let facet = i < FACETS.len();
+            bytes.text(if facet { "facet" } else { "number" });
+            bytes.text(if facet {
+                "keyword"
+            } else if name == "population" {
+                "int"
+            } else {
+                "double"
+            });
+            let words = if facet { self.facets[i].words() } else { 0 };
+            bytes.seq(&[words, 0]);
+            let chunks = &self.chunks[i];
+            bytes.var(chunks.len());
+            let (mut pack, mut offset) = (0, 0);
+            for c in chunks {
+                bytes.zig(c.ptr.pack as i32 - pack);
+                bytes.zig(c.ptr.start as i32 - offset);
+                pack = c.ptr.pack as i32;
+                offset = c.ptr.start as i32;
+                bytes.var(c.ptr.len);
+                bytes.push(c.width);
+            }
+            if !facet {
+                bytes.push(1);
+                bitmap(&mut bytes, chunks, |c| c.range.is_some());
+                for (min, max) in chunks.iter().filter_map(|c| c.range) {
+                    bytes.extend(min.to_le_bytes());
+                    bytes.extend(max.to_le_bytes());
+                }
+            } else if words <= 64 {
+                bytes.push(2);
+                bytes.var(words);
+                bitmap(&mut bytes, chunks, |_| true);
+                for c in chunks {
+                    for j in 0..words {
+                        bytes.extend(c.words.get(j).copied().unwrap_or(0).to_le_bytes());
+                    }
+                }
+            } else {
+                bytes.push(0);
+            }
+        }
+        let (file, _, _) = object(dir, "doc-values/manifest", &bytes)?;
+        manifest["lazy_manifests"]["doc_values_v2"] = json!(file);
+        let mut dict = Directory::new(dir.join("facets"))?;
+        let mut keys = FACETS;
+        keys.sort_unstable();
+        let mut fields = json!({});
+        for key in keys {
+            let f = &self.facets[FACETS.iter().position(|&x| x == key).unwrap()];
+            let count = f.values.len() + 1;
+            manifest["facets"][key] = json!({"count":count});
+            fields[key] = json!({"count":count});
+            let mut b = b"RFFD".to_vec();
+            b.seq(&[1, count, 0, 0, 0]);
+            for (v, n) in &f.values {
+                b.text(v);
+                b.text(v);
+                b.var(*n as usize);
+            }
+            dict.insert(key, &b)?;
+            if key == "type" {
+                let types: Vec<Value> = f
+                    .values
+                    .iter()
+                    .map(|(v, n)| json!({"value":v,"label":v,"n":n}))
+                    .collect();
+                fs::write(dir.join("_build/types.json"), serde_json::to_vec(&types)?)?;
+            }
+        }
+        manifest["facet_dictionaries"] = json!({"format":"rffacets-v1","fields":fields,"directory":dict.finish()?,"packs":"facets/packs/"});
+        Ok(())
+    }
+}

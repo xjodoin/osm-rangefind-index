@@ -1,0 +1,27 @@
+use anyhow::{Context, Result};
+use serde_json::json;
+use std::{env, path::PathBuf};
+
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let input = PathBuf::from(args.next().context("missing corpus path")?);
+    let output = PathBuf::from(args.next().context("missing output directory")?);
+    let mut config = json!({"meta":{"region":"example"}});
+    if let Some(stats) = args.next() {
+        let path = PathBuf::from(stats);
+        rf_search::stats(&[("example".into(), input.clone())], &path)?;
+        config["scoringStats"] = json!(path.join("scoring-stats.json"));
+    }
+    if let Some(leaf) = args.next() {
+        config["overrides"] = json!({"geoLeafSize":leaf.to_string_lossy().parse::<u64>()?});
+    }
+    if let Some(capsules) = args.next() {
+        config["overrides"]["geoCapsules"] = json!(capsules.to_string_lossy().parse::<bool>()?);
+    }
+    let manifest = rf_search::build(&input, &output, &config)?;
+    println!(
+        "{} documents, {} terms, {} postings",
+        manifest["total"], manifest["stats"]["terms"], manifest["stats"]["postings"]
+    );
+    Ok(())
+}

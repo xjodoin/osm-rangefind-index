@@ -1,0 +1,43 @@
+[workspace]
+members = ["addresses", "roads", "search"]
+resolver = "2"
+
+[package]
+name = "osm-indexer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+serde_json = { version="1", features=["preserve_order"] }
+clap = { version = "4", features = ["derive","env"] }
+chrono = "0.4"
+flate2 = { version="1", features=["zlib-rs"] }
+osmpbf = "0.3"
+roaring = "0.11"
+rangefind = { git="https://github.com/xjodoin/rangefind", tag="v0.6.1", default-features=false, features=["analysis","authority"] }
+reqwest = { version="0.12", default-features=false, features=["blocking","rustls-tls","json"] }
+sha2="0.10"
+futures="0.3"
+regex="1"
+csv="1"
+hex="0.4"
+fs2="0.4"
+libc="0.2"
+walkdir="2"
+tempfile="3"
+rayon="1"
+ctrlc={version="3",features=["termination"]}
+md-5="0.10"
+
+object_store = { version = "0.12", features=["aws"] }
+tokio = { version = "1", features=["rt-multi-thread"] }
+rf-addresses = {path="addresses"}
+rf-search = {path="search"}
+rf-roads = {path="roads"}
+
+[profile.release]
+debug = false
+strip = true

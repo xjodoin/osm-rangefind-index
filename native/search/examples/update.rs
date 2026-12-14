@@ -1,0 +1,19 @@
+use anyhow::{Context, Result};
+use serde_json::json;
+use std::{env, path::PathBuf};
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1).map(PathBuf::from);
+    let prior = args.next().context("prior shard directory")?;
+    let old = args.next().context("prior corpus")?;
+    let fresh = args.next().context("fresh corpus")?;
+    let output = args.next().context("new shard directory")?;
+    let stats = args.next().context("scoring stats")?;
+    let config = json!({"meta":{"region":"example"},"scoringStats":stats});
+    let m = rf_search::update(&prior, &old, &fresh, &output, &config)?;
+    println!(
+        "{} documents, {} generations",
+        m["total"],
+        m["generations"].as_array().map_or(1, Vec::len)
+    );
+    Ok(())
+}

@@ -1,0 +1,207 @@
+mod analysis;
+pub mod binary;
+mod capsules;
+mod docs;
+mod generations;
+mod geo;
+pub use generations::update;
+use sha2::{Digest, Sha256};
+mod runs;
+mod scoring;
+use anyhow::{ensure, Context, Result};
+pub use scoring::stats;
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
+    path::Path,
+};
+
+fn scan(path: &Path, mut visitor: impl FnMut(u32, Value) -> Result<()>) -> Result<()> {
+    scan_bytes(path, |index, line| {
+        let value: Value = serde_json::from_slice(line)
+            .with_context(|| format!("invalid record {} in {}", index + 1, path.display()))?;
+        visitor(index, value)
+    })
+}
+
+fn scan_bytes(path: &Path, mut visitor: impl FnMut(u32, &[u8]) -> Result<()>) -> Result<()> {
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(path)?);
+    let input: Box<dyn Read> = if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        Box::new(flate2::bufread::MultiGzDecoder::new(reader))
+    } else {
+        Box::new(reader)
+    };
+    let mut stream = BufReader::with_capacity(256 * 1024, input);
+    let mut line = vec![];
+    let mut index = 0;
+    loop {
+        line.clear();
+        if stream.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        visitor(index, line.trim_ascii_end())?;
+        index += 1;
+        ensure!(index < i32::MAX as u32, "too many documents in one shard");
+    }
+    Ok(())
+}
+mod filters;
+mod postings;
+mod sorted;
+fn metadata(config: &Value) -> Value {
+    let mut meta = json!({"source":"OpenStreetMap","attribution":"© OpenStreetMap contributors","license":"ODbL-1.0","license_url":"https://www.openstreetmap.org/copyright"});
+    if config["additionalSources"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
+    {
+        meta["additional_sources"] = config["additionalSources"].clone();
+    }
+    if let Some(map) = config["meta"].as_object() {
+        for (k, v) in map {
+            meta[k] = v.clone();
+        }
+    }
+    meta
+}
+/// Build into a new directory. Callers swap the completed directory into
+/// place and publish the manifests after their immutable dependencies.
+pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
+    fs::create_dir_all(output)?;
+    ensure!(
+        fs::read_dir(output)?.next().is_none(),
+        "expected an empty shard staging directory"
+    );
+    fs::create_dir(output.join("_build"))?;
+    let stage = tempfile::Builder::new()
+        .prefix("spool-")
+        .tempdir_in(output.join("_build"))?;
+    let mut postings = runs::Runs::new(stage.path().join("terms"))?;
+    let mut authority = runs::Runs::new(stage.path().join("authority"))?;
+    let mut docs = docs::Docs::new(output)?;
+    let mut columns = docs::Columns::new(output, stage.path())?;
+    let mut filters = filters::Filters::new();
+    let mut points = geo::Points::default();
+    let scoring = scoring::Scoring::new(input, config)?;
+    let mut measure = scoring::Measure::default();
+    let mut initial = vec![];
+    let mut corpus = Sha256::new();
+    scan_bytes(input, |index, line| {
+        corpus.update(line);
+        corpus.update(b"\n");
+        let doc: Value = serde_json::from_slice(line)
+            .with_context(|| format!("invalid place {} in {}", index + 1, input.display()))?;
+        let terms = analysis::Terms::new(&doc);
+        measure.add(&doc, &terms);
+        let display = docs::payload(&doc, index)?;
+        docs.add(&display, index)?;
+        if initial.len() < 10 {
+            initial.push(display);
+        }
+        columns.add(&doc, index, &mut filters)?;
+        points.add(&doc, index);
+        for (key, score) in terms.scores(scoring.avg) {
+            postings.push(key, index, score)?;
+        }
+        for (key, score) in analysis::authority(&doc) {
+            authority.push(key, index, score)?;
+        }
+        Ok(())
+    })?;
+    ensure!(measure.total > 0, "empty corpus");
+    fs::write(
+        output.join("_build/corpus.sha256"),
+        hex::encode(corpus.finalize()),
+    )?;
+    let mut manifest = json!({
+        "version":1,"engine":"rangefind","meta":metadata(config),
+        "features":{"objectPointers":true,"checksummedObjects":true,"contentAddressedObjects":true,"denseDocPointers":true,"rangeDirectoryV2":true,"facetSummaryUint32":true,"docValues":true,"facetDictionaries":true,"authority":true,"mainIndexTypo":true,"geo":true,"suggest":true},
+        "object_store":{"format":"rfobject-v1","pointer_format":"rfbp-v1","checksum":"sha256","compression":"gzip-member","immutable_names":true,"name_hash":{"algorithm":"sha256","length":24}},
+        "built_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+        "total":measure.total,"field_stats":{"total":measure.total,"field_totals":measure.totals()},
+        "id_map":"docs/id-map.jsonl.gz","docs":docs.finish(output,measure.total as u32)?,
+        "initial_results":initial,
+        "fields":[
+          {"name":"title","path":"search_name","weight":6,"b":0.4,"phrase":true,"proximity":false,"proximityWeight":0},
+          {"name":"aliases","path":"aliases","weight":4,"b":0.5,"phrase":true,"proximity":false,"proximityWeight":0},
+          {"name":"address","path":"address_search","weight":10,"b":0.2,"phrase":false,"proximity":false,"proximityWeight":0},
+          {"name":"body","path":"body","weight":1,"b":0.75,"phrase":false,"proximity":false,"proximityWeight":0}],
+        "numbers":[{"name":"population","type":"int","sortable":true},{"name":"prominence","type":"double","sortable":true},{"name":"location.lat","type":"double","sortable":false,"geo_component":"location"},{"name":"location.lon","type":"double","sortable":false,"geo_component":"location"}],
+        "booleans":[],"sorts":[],"block_filters":[],
+        "rankPrior":{"field":"prominence","boost":0.45,"overfetch":4},
+        "analysis":rangefind::analysis::default_analysis_profile(),
+        "search":{"postingOrder":"doc-id","typo":{"mode":"main-index","trigger":"zero-or-weak","maxEdits":2,"maxTokenCandidates":8,"maxQueryPlans":5,"maxCorrectedSearches":3,"maxShardLookups":12}}});
+    columns.finish(output, &mut manifest)?;
+    filters.publish(output, &mut manifest)?;
+    let size = config["overrides"]["geoLeafSize"].as_u64().unwrap_or(512) as usize;
+    let capsules = config["overrides"]["geoCapsules"]
+        .as_bool()
+        .unwrap_or(false);
+    manifest["geo"] = points.finish(
+        output,
+        size,
+        &filters,
+        capsules.then_some(&manifest["docs"]["pointers"]),
+    )?;
+    manifest["features"]["geo"] = json!(!manifest["geo"].is_null());
+    manifest["features"]["geoCapsules"] = json!(capsules && !manifest["geo"].is_null());
+    manifest["features"]["geoCategoryCells"] = json!(manifest["geo"]["fields"]["location"]
+        ["category_cells"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+    postings::terms(output, postings, scoring, &filters, &mut manifest)?;
+    postings::authority(output, authority, &mut manifest)?;
+    stage.close()?;
+    let mut full = manifest.clone();
+    // The object collector cannot inspect transitive references inside
+    // compressed directories. Keep an exhaustive immutable inventory in
+    // the full manifest, including pointer and checksum sidecars.
+    for (group, rel) in [
+        ("docs", "docs/packs"),
+        ("terms", "terms/packs"),
+        ("postingBlocks", "terms/block-packs"),
+        ("docValues", "doc-values/packs"),
+        ("docValueSorted", "doc-values/sorted-packs"),
+        ("filterBitmaps", "filter-bitmaps/packs"),
+        ("authority", "authority/packs"),
+        ("facets", "facets/packs"),
+        ("geo", "geo/point-packs"),
+        ("geoCategoryCells", "geo/category-cells/packs"),
+        ("docPages", "docs/page-packs"),
+        ("queryBundles", "bundles/packs"),
+        ("docValueSidecars", "doc-values"),
+    ] {
+        let path = output.join(rel);
+        let mut entries = vec![];
+        if path.try_exists()? {
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid pack name"))?;
+                if entry.file_type()?.is_file()
+                    && (name.ends_with(".bin") || name.ends_with(".bin.gz"))
+                {
+                    entries.push(name);
+                }
+            }
+        }
+        entries.sort_unstable();
+        if group == "docValueSidecars" {
+            for name in &mut entries {
+                *name = format!("{rel}/{name}");
+            }
+        }
+        full["object_store"]["pack_table"][group] = json!(entries);
+    }
+    fs::write(output.join("manifest.json"), serde_json::to_vec(&full)?)?;
+    fs::write(
+        output.join("manifest.min.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    Ok(manifest)
+}

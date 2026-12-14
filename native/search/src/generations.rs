@@ -1,0 +1,516 @@
+//! Copy-on-write incremental builds compatible with Rangefind's generational
+//! reader. A replaced document is tombstoned only in its live generation.
+//! Corpus fingerprints bind every update to the exact complete input it
+//! replaces. Previous manifests and packs are never changed in place.
+use crate::{build, metadata, scan, scan_bytes};
+use anyhow::{ensure, Context, Result};
+use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, File},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
+    path::Path,
+};
+
+const MAX_CHANGES: usize = 1_000_000;
+#[derive(Deserialize)]
+struct Identity<'a> {
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+}
+struct Delta {
+    // Keying by fresh row keeps only changed ids and lets us rescan the
+    // compressed input once, without retaining payloads or byte offsets.
+    rows: HashSet<u32>,
+    replaced: HashSet<String>,
+    deleted: usize,
+    digest: String,
+    total: usize,
+}
+
+// Partition on the id so both versions always land together. Compare actual
+// ids within partitions, not their hashes. No global in-memory corpus map.
+fn changes(
+    previous: &Path,
+    old: &Path,
+    fresh: &Path,
+    expected: usize,
+    scratch: &Path,
+) -> Result<Option<Delta>> {
+    let shards = expected.div_ceil(200_000).clamp(1, 128);
+    let mut writers = (0..shards)
+        .map(|i| File::create(scratch.join(i.to_string())).map(BufWriter::new))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut changes = Delta {
+        rows: HashSet::new(),
+        replaced: HashSet::new(),
+        deleted: 0,
+        digest: String::new(),
+        total: 0,
+    };
+    for (side, path) in [old, fresh].into_iter().enumerate() {
+        let mut corpus = Sha256::new();
+        let mut total = 0;
+        scan_bytes(path, |row, line| {
+            let identity: Identity = serde_json::from_slice(line)?;
+            ensure!(!identity.id.is_empty(), "missing place id");
+            let id = identity.id.as_bytes();
+            let part = id.iter().fold(0usize, |h, &byte| {
+                h.wrapping_mul(131).wrapping_add(byte as usize)
+            }) % shards;
+            let writer = &mut writers[part];
+            writer.write_all(&[side as u8])?;
+            writer.write_all(&u16::try_from(id.len())?.to_le_bytes())?;
+            writer.write_all(id)?;
+            writer.write_all(&row.to_le_bytes())?;
+            writer.write_all(&Sha256::digest(line))?;
+            corpus.update(line);
+            corpus.update(b"\n");
+            total += 1;
+            Ok(())
+        })?;
+        let digest = hex::encode(corpus.finalize());
+        if side == 0 {
+            if total != expected
+                || digest != fs::read_to_string(previous.join("_build/corpus.sha256"))?
+            {
+                return Ok(None);
+            }
+        } else {
+            changes.total = total;
+            changes.digest = digest;
+        }
+    }
+    for (i, mut writer) in writers.into_iter().enumerate() {
+        writer.flush()?;
+        drop(writer);
+        let path = scratch.join(i.to_string());
+        let mut input = BufReader::new(File::open(&path)?);
+        let mut before = HashMap::new();
+        let mut seen = HashSet::new();
+        while !input.fill_buf()?.is_empty() {
+            let mut header = [0; 3];
+            input.read_exact(&mut header)?;
+            let mut id = vec![0; u16::from_le_bytes([header[1], header[2]]) as usize];
+            input.read_exact(&mut id)?;
+            let id = String::from_utf8(id)?;
+            let mut row = [0; 4];
+            input.read_exact(&mut row)?;
+            let mut hash = [0; 32];
+            input.read_exact(&mut hash)?;
+            if header[0] == 0 {
+                if before.insert(id, hash).is_some() {
+                    return Ok(None);
+                }
+            } else {
+                if let Some(old) = before.remove(&id) {
+                    if old != hash {
+                        changes.rows.insert(u32::from_le_bytes(row));
+                        changes.replaced.insert(id.clone());
+                    }
+                } else {
+                    changes.rows.insert(u32::from_le_bytes(row));
+                }
+                if !seen.insert(id) || changes.rows.len() > MAX_CHANGES {
+                    return Ok(None);
+                }
+            }
+        }
+        changes.deleted += before.len();
+        if changes.deleted + changes.rows.len() > MAX_CHANGES {
+            return Ok(None);
+        }
+        changes.replaced.extend(before.into_keys());
+        drop(input);
+        fs::remove_file(path)?;
+    }
+    Ok(Some(changes))
+}
+
+fn read(path: &Path) -> Result<Value> {
+    Ok(serde_json::from_reader(File::open(path)?)?)
+}
+
+fn generation(m: &Value, number: usize) -> Value {
+    let (path, manifest) = if number == 0 {
+        (String::new(), "manifest.gen0000.min.json".to_owned())
+    } else {
+        let path = format!("gen-{number:04}/");
+        (path.clone(), format!("{path}manifest.min.json"))
+    };
+    json!({"path":path,"manifest":manifest,"total":m["total"],"field_stats":m["field_stats"],"id_map":"docs/id-map.jsonl.gz","tombstones":[]})
+}
+
+fn tombstone(
+    previous: &Path,
+    generations: &mut [Value],
+    changed: &HashSet<String>,
+) -> Result<bool> {
+    let mut removed = HashSet::new();
+    for g in generations {
+        let mut deleted: HashSet<u32> = serde_json::from_value(g["tombstones"].clone())?;
+        let map = previous
+            .join(g["path"].as_str().unwrap())
+            .join("docs/id-map.jsonl.gz");
+        let mut count = 0;
+        scan(&map, |index, pair| {
+            let id = pair[0].as_str().context("invalid id map")?;
+            ensure!(pair[1] == index, "invalid local document number");
+            if !deleted.contains(&index) && changed.contains(id) {
+                ensure!(removed.insert(id.to_owned()), "duplicate live id");
+                deleted.insert(index);
+            }
+            count += 1;
+            Ok(())
+        })?;
+        if g["total"] != count {
+            return Ok(false);
+        }
+        let mut list = deleted.into_iter().collect::<Vec<_>>();
+        list.sort_unstable();
+        g["tombstones"] = json!(list);
+    }
+    Ok(removed.len() == changed.len())
+}
+
+fn link(source: &Path, target: &Path) -> Result<()> {
+    if fs::hard_link(source, target).is_err() {
+        fs::copy(source, target)?;
+    }
+    Ok(())
+}
+fn copy_objects(source: &Path, target: &Path, root: bool) -> Result<()> {
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "_build" || (root && (name == "manifest.json" || name == "manifest.min.json")) {
+            continue;
+        }
+        let output = target.join(name);
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_objects(&entry.path(), &output, false)?;
+        } else {
+            ensure!(kind.is_file(), "unsupported object inside previous index");
+            link(&entry.path(), &output)?;
+        }
+    }
+    Ok(())
+}
+
+type Rows = std::io::Lines<BufReader<MultiGzDecoder<BufReader<File>>>>;
+fn rows(dir: &Path, name: &str) -> Result<Rows> {
+    Ok(
+        BufReader::new(MultiGzDecoder::new(BufReader::new(File::open(
+            dir.join(name),
+        )?)))
+        .lines(),
+    )
+}
+fn advance(rows: &mut Rows) -> Result<Option<Value>> {
+    match rows.next() {
+        Some(line) => Ok(Some(serde_json::from_str(&line?)?)),
+        None => Ok(None),
+    }
+}
+// Match the reader's union semantics: maximum authority weight, summed
+// count. A document number without its generation is ambiguous, so omit
+// the direct hydration shortcut on all multi-generation shards.
+fn merge_sidecar(base: &Path, delta: &Path, out: &Path, suggest: bool) -> Result<()> {
+    let name = if suggest {
+        "suggest.jsonl.gz"
+    } else {
+        "terms.jsonl.gz"
+    };
+    let mut a = rows(base, name)?;
+    let mut b = rows(delta, name)?;
+    let mut next_a = advance(&mut a)?;
+    let mut next_b = advance(&mut b)?;
+    let mut writer = GzEncoder::new(
+        BufWriter::new(File::create(out.join(name))?),
+        Compression::fast(),
+    );
+    fn key(item: &Value) -> Result<&str> {
+        item.as_str()
+            .or_else(|| item[0].as_str())
+            .context("invalid routing key")
+    }
+    loop {
+        let order = match (&next_a, &next_b) {
+            (Some(x), Some(y)) => key(x)?.encode_utf16().cmp(key(y)?.encode_utf16()),
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (None, None) => break,
+        };
+        let mut result = if order == Ordering::Greater {
+            next_b.take().unwrap()
+        } else {
+            next_a.take().unwrap()
+        };
+        if suggest {
+            result[3] = json!(0);
+            if order == Ordering::Equal {
+                let other = next_b.take().unwrap();
+                let weight = |x: &Value| x[1].as_u64().context("invalid authority weight");
+                let count = |x: &Value| x[2].as_u64().context("invalid authority count");
+                result[1] = json!(weight(&result)?.max(weight(&other)?));
+                result[2] = json!(count(&result)? + count(&other)?);
+            }
+        }
+        serde_json::to_writer(&mut writer, &result)?;
+        writer.write_all(b"\n")?;
+        if order != Ordering::Greater {
+            next_a = advance(&mut a)?;
+        }
+        if order != Ordering::Less {
+            next_b = advance(&mut b)?;
+        }
+    }
+    writer.finish()?.flush()?;
+    Ok(())
+}
+
+fn merge_types(old: &Path, delta: &Path, out: &Path) -> Result<()> {
+    let mut counts = BTreeMap::new();
+    for dir in [old, delta] {
+        let values = read(&dir.join("types.json"))?;
+        for row in values.as_array().context("invalid types")? {
+            let value = row["value"].as_str().context("invalid type")?;
+            *counts.entry(value.to_owned()).or_insert(0u64) +=
+                row["n"].as_u64().context("invalid type count")?;
+        }
+    }
+    let types: Vec<_> = counts
+        .into_iter()
+        .map(|(value, n)| json!({"value":value,"label":value,"n":n}))
+        .collect();
+    fs::write(out.join("types.json"), serde_json::to_vec(&types)?)?;
+    Ok(())
+}
+
+fn base_ready(dir: &Path, root: &Value, gens: &[Value], remote: bool) -> Result<bool> {
+    if root["engine"] != "rangefind" || root["version"] != 1 || gens.is_empty() {
+        return Ok(false);
+    }
+    for (n, g) in gens.iter().enumerate() {
+        let expected = generation(g, n);
+        if ["manifest", "path", "id_map"]
+            .iter()
+            .any(|&k| g[k] != expected[k])
+            || !g["tombstones"].is_array()
+        {
+            return Ok(false);
+        }
+        let child = dir.join(expected["path"].as_str().unwrap());
+        let path = if n == 0 && root["generations"].is_null() {
+            "manifest.min.json"
+        } else {
+            expected["manifest"].as_str().unwrap()
+        };
+        let full = dir.join(path.replace(".min.json", ".json"));
+        let min = dir.join(path);
+        if !child.join("docs/id-map.jsonl.gz").is_file() || !full.is_file() || !min.is_file() {
+            return Ok(false);
+        }
+        let full = read(&full)?;
+        let min = read(&min)?;
+        if full["total"] != g["total"]
+            || full["built_at"] != min["built_at"]
+            || !full["object_store"]["pack_table"].is_object()
+        {
+            return Ok(false);
+        }
+        if !remote {
+            // A pruned index may only be reused when the caller has verified
+            // all immutable objects still exist in the target object store.
+            if !child.join("docs/packs").is_dir() || !child.join("terms/packs").is_dir() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Build a fresh staged shard from the previous complete input and a new
+/// corpus. Use the same frozen scoring statistics as the base. When a shard
+/// was pruned, remoteBase may only be set by a publisher that has confirmed
+/// remote availability of the previous immutable packs.
+pub fn update(
+    previous: &Path,
+    old_corpus: &Path,
+    fresh: &Path,
+    output: &Path,
+    config: &Value,
+) -> Result<Value> {
+    let fallback = || build(fresh, output, config);
+    let base = previous.join("_build");
+    if !old_corpus.is_file()
+        || !previous.join("manifest.min.json").is_file()
+        || ![
+            "terms.jsonl.gz",
+            "suggest.jsonl.gz",
+            "types.json",
+            "corpus.sha256",
+        ]
+        .iter()
+        .all(|name| base.join(name).is_file())
+    {
+        return fallback();
+    }
+    let root = read(&previous.join("manifest.min.json"))?;
+    let mut gens = root["generations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| vec![generation(&root, 0)]);
+    let cap = config["maxGenerations"].as_u64().unwrap_or(6).max(1);
+    if gens.len() as u64 >= cap
+        || !base_ready(previous, &root, &gens, config["remoteBase"] == true)?
+    {
+        return fallback();
+    }
+    fs::create_dir_all(output)?;
+    ensure!(
+        fs::read_dir(output)?.next().is_none(),
+        "expected empty staging directory"
+    );
+    ensure!(
+        !output.canonicalize()?.starts_with(previous.canonicalize()?),
+        "staging must be outside previous shard"
+    );
+    let tmp = tempfile::Builder::new()
+        .prefix("rf-delta-")
+        .tempdir_in(output.parent().context("missing staging parent")?)?;
+    let work = tmp.path();
+    let total = root["total"].as_u64().context("missing total")? as usize;
+    let Some(diff) = changes(previous, old_corpus, fresh, total, work)? else {
+        drop(tmp);
+        return fallback();
+    };
+    let removed: usize = gens
+        .iter()
+        .map(|g| g["tombstones"].as_array().unwrap().len())
+        .sum();
+    // Deletion-only updates have no postings. Compact them, and account for
+    // every deletion in mixed deltas in the same live-id map as replacements.
+    let max_delta = config["maxDeltaRatio"].as_f64().unwrap_or(0.3);
+    let max_deleted = config["maxDeletedRatio"].as_f64().unwrap_or(0.005);
+    let documents = diff.total.max(1) as f64;
+    let excessive = (diff.rows.is_empty() && diff.deleted > 0)
+        || diff.rows.len() as f64 / documents > max_delta
+        || diff.deleted as f64 / documents > max_deleted
+        || (total >= 1000
+            && (diff.replaced.len() + removed) * 4 > total + removed + diff.rows.len());
+    if excessive || (!diff.replaced.is_empty() && !tombstone(previous, &mut gens, &diff.replaced)?)
+    {
+        drop(tmp);
+        return fallback();
+    }
+    let sidecars = output.join("_build");
+    fs::create_dir(&sidecars)?;
+    copy_objects(previous, output, true)?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let (mut manifest, mut full) = if diff.rows.is_empty() {
+        for name in ["terms.jsonl.gz", "suggest.jsonl.gz", "types.json"] {
+            link(&base.join(name), &sidecars.join(name))?;
+        }
+        (root, read(&previous.join("manifest.json"))?)
+    } else {
+        if gens.len() == 1 {
+            for suffix in [".json", ".min.json"] {
+                link(
+                    &previous.join(format!("manifest{suffix}")),
+                    &output.join(format!("manifest.gen0000{suffix}")),
+                )?;
+            }
+        }
+        let path = work.join("delta.jsonl");
+        let mut stream = BufWriter::new(File::create(&path)?);
+        let mut verify = Sha256::new();
+        scan_bytes(fresh, |row, line| {
+            verify.update(line);
+            verify.update(b"\n");
+            if diff.rows.contains(&row) {
+                stream.write_all(line)?;
+                stream.write_all(b"\n")?;
+            }
+            Ok(())
+        })?;
+        stream.flush()?;
+        drop(stream);
+        ensure!(
+            hex::encode(verify.finalize()) == diff.digest,
+            "corpus changed during update"
+        );
+        let number = gens.len();
+        let dir = output.join(format!("gen-{number:04}"));
+        let mut config = config.clone();
+        if config["scoringStats"].as_str().is_none_or(str::is_empty) {
+            let summary = work.join("stats.json");
+            crate::stats(&[("fresh".into(), fresh.to_owned())], &summary)?;
+            config["scoringStats"] = json!(summary);
+        }
+        let delta = build(&path, &dir, &config)?;
+        gens.push(generation(&delta, number));
+        let alive: usize = gens
+            .iter()
+            .map(|g| {
+                g["total"].as_u64().unwrap() as usize - g["tombstones"].as_array().unwrap().len()
+            })
+            .sum();
+        ensure!(alive == diff.total, "generational total mismatch");
+        let new = dir.join("_build");
+        merge_sidecar(&base, &new, &sidecars, false)?;
+        merge_sidecar(&base, &new, &sidecars, true)?;
+        merge_types(&base, &new, &sidecars)?;
+        fs::remove_dir_all(new)?;
+        let mut m = json!({"version":1,"engine":"rangefind","features":{"generations":true},"generations":gens,"total":alive});
+        // Federation reads the public schema from each shard root. Do not
+        // copy pack references or expose shortcuts unsupported by a child.
+        for name in [
+            "analysis",
+            "numbers",
+            "booleans",
+            "geo",
+            "fields",
+            "sorts",
+            "rankPrior",
+            "search",
+        ] {
+            m[name] = root[name].clone();
+        }
+        for name in [
+            "facetSummaryUint32",
+            "geoCapsules",
+            "geoCategoryCells",
+            "geo",
+            "authority",
+            "suggest",
+            "mainIndexTypo",
+            "docValues",
+            "docValueSorted",
+            "filterBitmaps",
+            "facetDictionaries",
+        ] {
+            m["features"][name] =
+                json!(root["features"][name] == true && delta["features"][name] == true);
+        }
+        (m.clone(), m)
+    };
+    fs::write(sidecars.join("corpus.sha256"), diff.digest)?;
+    for m in [&mut manifest, &mut full] {
+        m["meta"] = metadata(config);
+        m["built_at"] = json!(now);
+    }
+    fs::write(output.join("manifest.json"), serde_json::to_vec(&full)?)?;
+    fs::write(
+        output.join("manifest.min.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    Ok(manifest)
+}

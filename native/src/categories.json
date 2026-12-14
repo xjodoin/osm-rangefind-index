@@ -1,0 +1,589 @@
+{
+  "types": [
+    "restaurant",
+    "cafe",
+    "fast_food",
+    "bar",
+    "pub",
+    "biergarten",
+    "food_court",
+    "ice_cream",
+    "nightclub",
+    "pharmacy",
+    "hospital",
+    "clinic",
+    "doctors",
+    "dentist",
+    "veterinary",
+    "optician",
+    "chemist",
+    "bank",
+    "atm",
+    "bureau_de_change",
+    "post_office",
+    "police",
+    "fire_station",
+    "townhall",
+    "courthouse",
+    "embassy",
+    "library",
+    "community_centre",
+    "childcare",
+    "kindergarten",
+    "school",
+    "college",
+    "university",
+    "driving_school",
+    "place_of_worship",
+    "grave_yard",
+    "marketplace",
+    "toilets",
+    "recycling",
+    "fuel",
+    "charging_station",
+    "parking",
+    "bicycle_parking",
+    "car_wash",
+    "car_rental",
+    "bicycle_rental",
+    "bus_station",
+    "ferry_terminal",
+    "taxi",
+    "aerodrome",
+    "supermarket",
+    "convenience",
+    "bakery",
+    "butcher",
+    "greengrocer",
+    "seafood",
+    "deli",
+    "cheese",
+    "chocolate",
+    "confectionery",
+    "pastry",
+    "alcohol",
+    "beverages",
+    "coffee",
+    "tea",
+    "health_food",
+    "farm",
+    "clothes",
+    "shoes",
+    "jewelry",
+    "boutique",
+    "department_store",
+    "mall",
+    "second_hand",
+    "charity",
+    "antiques",
+    "books",
+    "stationery",
+    "gift",
+    "toys",
+    "sports",
+    "outdoor",
+    "bicycle",
+    "car",
+    "car_repair",
+    "car_parts",
+    "motorcycle",
+    "tyres",
+    "hardware",
+    "doityourself",
+    "paint",
+    "electronics",
+    "computer",
+    "mobile_phone",
+    "appliance",
+    "furniture",
+    "kitchen",
+    "bed",
+    "carpet",
+    "florist",
+    "garden_centre",
+    "pet",
+    "music",
+    "musical_instrument",
+    "photo",
+    "video_games",
+    "newsagent",
+    "kiosk",
+    "tobacco",
+    "variety_store",
+    "general",
+    "hairdresser",
+    "beauty",
+    "cosmetics",
+    "massage",
+    "tattoo",
+    "laundry",
+    "dry_cleaning",
+    "travel_agency",
+    "copyshop",
+    "funeral_directors",
+    "tailor",
+    "storage_rental",
+    "park",
+    "playground",
+    "garden",
+    "nature_reserve",
+    "sports_centre",
+    "fitness_centre",
+    "swimming_pool",
+    "water_park",
+    "stadium",
+    "pitch",
+    "golf_course",
+    "miniature_golf",
+    "ice_rink",
+    "bowling_alley",
+    "escape_game",
+    "amusement_arcade",
+    "dog_park",
+    "marina",
+    "sauna",
+    "beach",
+    "hotel",
+    "motel",
+    "hostel",
+    "guest_house",
+    "apartment",
+    "chalet",
+    "camp_site",
+    "caravan_site",
+    "museum",
+    "gallery",
+    "attraction",
+    "viewpoint",
+    "information",
+    "theme_park",
+    "zoo",
+    "aquarium",
+    "cinema",
+    "theatre",
+    "casino",
+    "castle",
+    "monument",
+    "memorial",
+    "ruins",
+    "archaeological_site"
+  ],
+  "aliases": {
+    "restaurant": [
+      "resto",
+      "restos"
+    ],
+    "cafe": [
+      "cafe",
+      "coffee",
+      "coffee shop"
+    ],
+    "fast_food": [
+      "restauration rapide"
+    ],
+    "bar": [],
+    "pub": [
+      "brasserie"
+    ],
+    "ice_cream": [
+      "creme glacee",
+      "glacier"
+    ],
+    "nightclub": [
+      "boite de nuit",
+      "night club"
+    ],
+    "pharmacy": [
+      "pharmacie",
+      "drugstore",
+      "drug store"
+    ],
+    "hospital": [
+      "hopital",
+      "hopitaux"
+    ],
+    "clinic": [
+      "clinique"
+    ],
+    "doctors": [
+      "doctor",
+      "medecin",
+      "medecins",
+      "docteur"
+    ],
+    "dentist": [
+      "dentiste"
+    ],
+    "veterinary": [
+      "veterinaire",
+      "vet"
+    ],
+    "optician": [
+      "opticien",
+      "lunetterie"
+    ],
+    "bank": [
+      "banque"
+    ],
+    "atm": [
+      "guichet automatique",
+      "cash machine",
+      "distributeur"
+    ],
+    "post_office": [
+      "bureau de poste",
+      "poste"
+    ],
+    "fire_station": [
+      "caserne de pompiers",
+      "pompiers"
+    ],
+    "townhall": [
+      "hotel de ville",
+      "mairie",
+      "city hall",
+      "town hall"
+    ],
+    "courthouse": [
+      "palais de justice",
+      "tribunal"
+    ],
+    "embassy": [
+      "ambassade"
+    ],
+    "library": [
+      "bibliotheque"
+    ],
+    "community_centre": [
+      "centre communautaire",
+      "community center"
+    ],
+    "childcare": [
+      "garderie",
+      "daycare"
+    ],
+    "kindergarten": [
+      "maternelle"
+    ],
+    "school": [
+      "ecole"
+    ],
+    "university": [
+      "universite"
+    ],
+    "place_of_worship": [
+      "church",
+      "eglise",
+      "mosque",
+      "mosquee",
+      "synagogue",
+      "temple"
+    ],
+    "grave_yard": [
+      "cemetery",
+      "cimetiere"
+    ],
+    "marketplace": [
+      "marche",
+      "farmers market",
+      "marche public"
+    ],
+    "toilets": [
+      "toilettes",
+      "washroom",
+      "restroom",
+      "wc"
+    ],
+    "fuel": [
+      "essence",
+      "station essence",
+      "station service",
+      "gas station",
+      "petrol station"
+    ],
+    "charging_station": [
+      "borne de recharge",
+      "ev charging"
+    ],
+    "aerodrome": [
+      "airport",
+      "aeroport"
+    ],
+    "parking": [
+      "stationnement"
+    ],
+    "car_wash": [
+      "lave auto"
+    ],
+    "bus_station": [
+      "gare routiere",
+      "bus terminal"
+    ],
+    "ferry_terminal": [
+      "traversier"
+    ],
+    "supermarket": [
+      "supermarche",
+      "epicerie",
+      "grocery",
+      "grocery store"
+    ],
+    "convenience": [
+      "depanneur",
+      "convenience store",
+      "corner store"
+    ],
+    "bakery": [
+      "boulangerie"
+    ],
+    "butcher": [
+      "boucherie"
+    ],
+    "greengrocer": [
+      "fruiterie"
+    ],
+    "seafood": [
+      "poissonnerie"
+    ],
+    "deli": [
+      "charcuterie"
+    ],
+    "cheese": [
+      "fromagerie"
+    ],
+    "chocolate": [
+      "chocolaterie",
+      "chocolatier"
+    ],
+    "confectionery": [
+      "confiserie"
+    ],
+    "pastry": [
+      "patisserie"
+    ],
+    "alcohol": [
+      "liquor store",
+      "liquor"
+    ],
+    "health_food": [
+      "produits naturels",
+      "health food store"
+    ],
+    "clothes": [
+      "vetements",
+      "clothing",
+      "clothing store"
+    ],
+    "shoes": [
+      "chaussures",
+      "shoe store"
+    ],
+    "jewelry": [
+      "bijouterie",
+      "jewellery"
+    ],
+    "department_store": [
+      "grand magasin"
+    ],
+    "mall": [
+      "centre commercial",
+      "shopping mall",
+      "shopping centre",
+      "shopping center"
+    ],
+    "books": [
+      "librairie",
+      "bookstore",
+      "book store",
+      "bookshop"
+    ],
+    "toys": [
+      "jouets",
+      "toy store"
+    ],
+    "bicycle": [
+      "velo",
+      "bike shop",
+      "bike store"
+    ],
+    "car": [
+      "car dealer",
+      "car dealership",
+      "concessionnaire"
+    ],
+    "car_repair": [
+      "garage",
+      "mecanicien",
+      "auto repair"
+    ],
+    "hardware": [
+      "quincaillerie"
+    ],
+    "doityourself": [
+      "bricolage",
+      "home improvement"
+    ],
+    "electronics": [
+      "electronique"
+    ],
+    "furniture": [
+      "meubles"
+    ],
+    "florist": [
+      "fleuriste",
+      "flower shop"
+    ],
+    "garden_centre": [
+      "jardinerie",
+      "garden center"
+    ],
+    "pet": [
+      "animalerie",
+      "pet store",
+      "pet shop"
+    ],
+    "tobacco": [
+      "tabagie",
+      "tabac"
+    ],
+    "hairdresser": [
+      "coiffeur",
+      "salon de coiffure",
+      "barber",
+      "barbier"
+    ],
+    "beauty": [
+      "beauty salon",
+      "salon de beaute"
+    ],
+    "laundry": [
+      "buanderie",
+      "laverie",
+      "laundromat"
+    ],
+    "dry_cleaning": [
+      "nettoyeur",
+      "pressing"
+    ],
+    "travel_agency": [
+      "agence de voyage"
+    ],
+    "park": [
+      "parc"
+    ],
+    "playground": [
+      "aire de jeux"
+    ],
+    "garden": [
+      "jardin"
+    ],
+    "sports_centre": [
+      "centre sportif",
+      "sports center"
+    ],
+    "fitness_centre": [
+      "gym",
+      "fitness",
+      "salle de sport",
+      "fitness center"
+    ],
+    "swimming_pool": [
+      "piscine",
+      "pool"
+    ],
+    "stadium": [
+      "stade"
+    ],
+    "golf_course": [
+      "golf",
+      "terrain de golf"
+    ],
+    "ice_rink": [
+      "patinoire",
+      "skating rink"
+    ],
+    "bowling_alley": [
+      "bowling",
+      "quilles"
+    ],
+    "dog_park": [
+      "parc a chiens"
+    ],
+    "hotel": [
+      "hotel"
+    ],
+    "hostel": [
+      "auberge"
+    ],
+    "guest_house": [
+      "gite"
+    ],
+    "camp_site": [
+      "camping",
+      "campground"
+    ],
+    "museum": [
+      "musee"
+    ],
+    "gallery": [
+      "galerie"
+    ],
+    "viewpoint": [
+      "point de vue",
+      "belvedere"
+    ],
+    "information": [
+      "tourist information",
+      "office de tourisme"
+    ],
+    "theme_park": [
+      "parc d attractions",
+      "amusement park"
+    ],
+    "cinema": [
+      "cinema",
+      "movie theater",
+      "movie theatre",
+      "movies"
+    ],
+    "theatre": [
+      "theatre",
+      "theater"
+    ],
+    "castle": [
+      "chateau"
+    ],
+    "police": [
+      "poste de police",
+      "police station"
+    ]
+  },
+  "excluded": [
+    "address",
+    "interpolated_address_range",
+    "postal_code",
+    "city",
+    "town",
+    "village",
+    "hamlet",
+    "municipality",
+    "borough",
+    "suburb",
+    "neighbourhood",
+    "quarter",
+    "locality",
+    "isolated_dwelling",
+    "island",
+    "islet",
+    "archipelago",
+    "region",
+    "district",
+    "province",
+    "state",
+    "county",
+    "country",
+    "continent",
+    "sea",
+    "ocean"
+  ]
+}

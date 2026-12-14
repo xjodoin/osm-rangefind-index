@@ -1,0 +1,1447 @@
+//! Durable stage transitions. Never advance a fingerprint before the output
+//! is closed and installed, or an upload identity before its manifest lands.
+use crate::{store::Store, *};
+use reqwest::{
+    blocking::Client,
+    header::{CONTENT_LENGTH, ETAG, LAST_MODIFIED},
+};
+use serde_json::json;
+use std::{collections::HashSet, io::Read};
+
+fn region_box(region: &Value) -> Result<Option<[f64; 4]>> {
+    if region["bbox"].is_null() {
+        return Ok(None);
+    }
+    let b: [f64; 4] = serde_json::from_value(region["bbox"].clone())?;
+    ensure!(
+        b[0] >= -90. && b[0] <= b[2] && b[2] <= 90. && b[1].abs() <= 180. && b[3].abs() <= 180.,
+        "invalid coverage for {}",
+        id(region)
+    );
+    Ok(Some(b))
+}
+fn neighbors(region: &Value, regions: &[Value]) -> Result<Value> {
+    let Some(a) = region_box(region)? else {
+        return Ok(json!([]));
+    };
+    let mut out = vec![];
+    let width = |b: [f64; 4]| {
+        if b[1] <= b[3] {
+            b[3] - b[1]
+        } else {
+            360. + b[3] - b[1]
+        }
+    };
+    let area = |b: [f64; 4]| width(b) * (b[2] - b[0]);
+    let wrap = |x: f64| {
+        if x > 180. {
+            x - 360.
+        } else if x < -180. {
+            x + 360.
+        } else {
+            x
+        }
+    };
+    for other in regions {
+        if id(region) == id(other) || other["roadIndexes"] == false {
+            continue;
+        }
+        let Some(b) = region_box(other)? else {
+            continue;
+        };
+        let dy = a[2].min(b[2]) - a[0].max(b[0]);
+        if dy < -0.02 {
+            continue;
+        }
+        let dx = [-360., 0., 360.]
+            .into_iter()
+            .map(|d| (a[1] + width(a)).min(b[1] + d + width(b)) - a[1].max(b[1] + d))
+            .fold(f64::NEG_INFINITY, f64::max);
+        if dx < -0.04 || dx.max(0.) * dy.max(0.) >= 0.8 * area(a).min(area(b)).max(1e-9) {
+            continue;
+        }
+        out.push(json!({"id":id(other),"bbox":[(b[0]-0.02).max(-90.),wrap(b[1]-0.02),(b[2]+0.02).min(90.),wrap(b[3]+0.02)]}));
+    }
+    out.sort_by(|a, b| id(a).cmp(id(b)));
+    Ok(json!(out))
+}
+fn room(dir: &Path, reserve: u64, extra: u64) -> Result<()> {
+    let have = fs2::available_space(dir)?;
+    ensure!(
+        have >= reserve.saturating_add(extra),
+        "insufficient disk space in {} ({have} available, {reserve} reserved, {extra} needed)",
+        dir.display()
+    );
+    Ok(())
+}
+fn remove(path: &Path) -> Result<()> {
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    if path.is_dir() {
+        fs::remove_dir_all(path)?
+    } else {
+        fs::remove_file(path)?
+    }
+    Ok(())
+}
+// A retry recovers a crash between either rename. Only generated directories
+// in the indexer's own namespace are eligible for replacement.
+fn recover(dest: &Path) -> Result<()> {
+    let old = dest.with_extension("previous");
+    if old.try_exists()? {
+        if dest.try_exists()? {
+            remove(&old)?
+        } else {
+            fs::rename(old, dest)?
+        }
+    }
+    Ok(())
+}
+fn stage(dest: &Path, build: impl FnOnce(&Path) -> Result<Value>) -> Result<Value> {
+    recover(dest)?;
+    let tmp = dest.with_extension("partial");
+    remove(&tmp)?;
+    fs::create_dir_all(&tmp)?;
+    let result = match build(&tmp) {
+        Ok(v) => v,
+        Err(e) => {
+            remove(&tmp)?;
+            return Err(e);
+        }
+    };
+    let old = dest.with_extension("previous");
+    if dest.try_exists()? {
+        fs::rename(dest, &old)?
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        recover(dest)?;
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    File::open(dest.parent().unwrap())?.sync_all()?;
+    remove(&old)?;
+    Ok(result)
+}
+fn prune_shard(dir: &Path) -> Result<()> {
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        let name = file.file_name();
+        let name = name.to_str().context("invalid shard filename")?;
+        if name == "_build" || (name.starts_with("manifest") && name.ends_with(".json")) {
+            continue;
+        }
+        if name.starts_with("gen-") && file.file_type()?.is_dir() {
+            prune_shard(&file.path())?;
+        } else if name == "docs" && file.file_type()?.is_dir() {
+            for part in fs::read_dir(file.path())? {
+                let part = part?;
+                if part.file_name() != "id-map.jsonl.gz" {
+                    remove(&part.path())?;
+                }
+            }
+        } else {
+            remove(&file.path())?;
+        }
+    }
+    Ok(())
+}
+fn retry<T>(mut request: impl FnMut() -> Result<T>, check: impl Fn() -> Result<()>) -> Result<T> {
+    for attempt in 0..3 {
+        check()?;
+        match request() {
+            Ok(v) => return Ok(v),
+            Err(e)
+                if attempt < 2
+                    && e.chain().any(|c| {
+                        c.is::<reqwest::Error>()
+                            || c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::TimedOut
+                                        | std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::UnexpectedEof
+                                )
+                            })
+                    }) =>
+            {
+                eprintln!("Retrying source request after transient failure");
+                std::thread::sleep(Duration::from_secs(2 << attempt));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+struct Input {
+    path: PathBuf,
+    key: String,
+    modified: String,
+    url: Option<String>,
+    size: u64,
+}
+impl Input {
+    fn describe(region: &Value, dir: &Path, client: &Client) -> Result<Self> {
+        if let Some(file) = region["pbf"].as_str() {
+            let path = fs::canonicalize(file)?;
+            let m = path.metadata()?;
+            ensure!(m.is_file() && m.len() > 0, "invalid pinned PBF");
+            let key = digest(&json!([
+                path,
+                m.len(),
+                m.modified()?
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos() as u64
+            ]));
+            return Ok(Self {
+                key,
+                modified: chrono::DateTime::<Utc>::from(m.modified()?).to_rfc2822(),
+                url: None,
+                path,
+                size: m.len(),
+            });
+        }
+        let source = region["geofabrik"]
+            .as_str()
+            .context("missing geofabrik source")?;
+        ensure!(
+            source.split('/').all(valid_id),
+            "invalid source path {source}"
+        );
+        let url = format!("https://download.geofabrik.de/{source}-latest.osm.pbf");
+        let response = client
+            .head(&url)
+            .timeout(Duration::from_secs(45))
+            .send()?
+            .error_for_status()?;
+        let read = |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let modified = read(LAST_MODIFIED);
+        let size = read(CONTENT_LENGTH).parse::<u64>()?;
+        ensure!(
+            size > 0 && (!modified.is_empty() || !read(ETAG).is_empty()),
+            "unversioned extract {url}"
+        );
+        Ok(Self {
+            key: digest(&json!([url, modified, size, read(ETAG)])),
+            modified,
+            url: Some(url),
+            path: dir.join("source.osm.pbf"),
+            size,
+        })
+    }
+    fn acquire(&self, client: &Client, reserve: u64) -> Result<()> {
+        let Some(url) = &self.url else { return Ok(()) };
+        let marker = self.path.with_extension("identity");
+        if self.path.metadata().is_ok_and(|m| m.len() == self.size)
+            && load(&marker, Value::Null)? == self.key
+        {
+            return Ok(());
+        }
+        let base = self.path.parent().unwrap();
+        room(base, reserve, self.size)?;
+        let mut part = tempfile::NamedTempFile::new_in(base)?;
+        let mut r = client.get(url).send()?.error_for_status()?;
+        ensure!(
+            r.content_length().is_none_or(|n| n == self.size),
+            "changed PBF size"
+        );
+        if !self.modified.is_empty() {
+            ensure!(
+                r.headers().get(LAST_MODIFIED).and_then(|x| x.to_str().ok())
+                    == Some(&self.modified),
+                "PBF changed between HEAD and download"
+            );
+        }
+        let mut buf = vec![0u8; 512 * 1024];
+        loop {
+            running()?;
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            part.write_all(&buf[..n])?
+        }
+        ensure!(
+            part.as_file().metadata()?.len() == self.size,
+            "short PBF download"
+        );
+        part.as_file().sync_all()?;
+        part.persist(&self.path)?;
+        save(&marker, &json!(self.key))
+    }
+}
+struct Job<'a> {
+    args: &'a Options,
+    config: Value,
+    regions: Vec<Value>,
+    profiles: Vec<String>,
+    root: PathBuf,
+    work: PathBuf,
+    db: Value,
+    store: Option<Store>,
+    reserve: u64,
+    deadline: Option<Instant>,
+    last_status: Option<Instant>,
+}
+impl Job<'_> {
+    fn selected(&self, r: &Value) -> bool {
+        self.args.regions.is_empty() || self.args.regions.iter().any(|s| s == id(r))
+    }
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d) || STOP.load(Ordering::Relaxed)
+    }
+    fn check(&self) -> Result<()> {
+        running()?;
+        ensure!(!self.expired(), "deadline reached, checkpoint retained");
+        Ok(())
+    }
+    fn data(&self, k: &str) -> PathBuf {
+        self.args.work.join("regions").join(k).join("data")
+    }
+    fn base(&self, k: &str) -> PathBuf {
+        self.data(k).join("osm-enriched-places.jsonl.gz")
+    }
+    fn pending(&self, k: &str) -> PathBuf {
+        self.data(k).join("osm-enriched-places.jsonl.pending.gz")
+    }
+    fn corpus(&self, k: &str) -> PathBuf {
+        if self.db["regions"][k]["pending"] == true {
+            self.pending(k)
+        } else {
+            self.base(k)
+        }
+    }
+    fn promote(&mut self, k: &str) -> Result<()> {
+        if self.db["regions"][k]["pending"] == true {
+            let pending = self.pending(k);
+            // Invalidate the legacy enrichment identity before replacing its bytes.
+            remove(&self.data(k).join("osm-enriched-places.jsonl.meta.json"))?;
+            fs::rename(pending, self.base(k))?;
+            #[cfg(unix)]
+            File::open(self.data(k))?.sync_all()?;
+            self.db["regions"][k]["pending"] = json!(false);
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+    fn checkpoint(&self) -> Result<()> {
+        save(&self.work.join("state.json"), &self.db)
+    }
+    fn progress(&mut self, phase: &str, current: &str) -> Result<()> {
+        eprintln!("[{}] {phase} {current}", now());
+        self.db["run"]["phase"] = json!(phase);
+        self.db["run"]["currentRegion"] = json!(current);
+        self.db["run"]["updatedAt"] = json!(now());
+        self.checkpoint()?;
+        let entries = &self.db["regions"];
+        let count = |k: &str| {
+            self.regions
+                .iter()
+                .filter(|r| entries[id(r)][k].is_string())
+                .count()
+        };
+        let total = self.regions.len();
+        let built = count("builtFingerprint");
+        let acquired = count("corpusKey");
+        let mut road_total = 0;
+        let mut road_built = 0;
+        let mut road_uploaded = 0;
+        let mut unavailable = 0;
+        for region in &self.regions {
+            if region["roadIndexes"] == false {
+                continue;
+            }
+            for profile in &self.profiles {
+                road_total += 1;
+                let road = &entries[id(region)]["roadIndexes"][profile];
+                unavailable += usize::from(road["unavailable"] == true);
+                road_built += usize::from(road["builtFingerprint"].is_string());
+                road_uploaded += usize::from(road["uploadedFingerprint"].is_string());
+            }
+        }
+        let published = self.db["publishedRoot"]["shards"].as_u64().unwrap_or(0);
+        let status = json!({"schemaVersion":1,"generatedAt":now(),"run":self.db["run"],
+   "index":{"phase":phase,"totalRegions":total,"acquiredRegions":acquired,"builtShards":built,"uploadedShards":count("uploadedFingerprint"),"publishedShards":published,
+     "publishedDocuments":self.db["publishedRoot"]["documents"].as_u64().unwrap_or(0),
+     "acquisitionPercent":acquired*100/total,"publicationPercent":published*100/total as u64,"lastPublishedAt":self.db["rootPublishedAt"],
+     "nextPendingRegions":self.regions.iter().filter(|r|entries[id(r)]["corpusKey"].is_null()).take(10).map(id).collect::<Vec<_>>()},
+   "roadIndexes":{"enabled":!self.profiles.is_empty(),"profiles":self.profiles,"total":road_total,"built":road_built,"uploaded":road_uploaded,"unavailable":unavailable,"catalogEntries":self.db["roadCatalogPublishedCount"],"catalogPublishedAt":self.db["roadCatalogPublishedAt"]},
+   "endpoints":self.endpoints()});
+        save(&self.root.join("status.json"), &status)?;
+        if let Some(store) = &self.store {
+            if self
+                .last_status
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(120))
+                || self.db["run"]["status"] != "running"
+            {
+                self.last_status = Some(Instant::now());
+                if let Err(e) = store.send("status.json", serde_json::to_vec(&status)?) {
+                    eprintln!("status update failed: {e}")
+                }
+            }
+        }
+        Ok(())
+    }
+    fn endpoints(&self) -> Value {
+        let mut e = json!({"discovery":".well-known/rangefind.json","status":"status.json","manifest":"manifest.min.json"});
+        if !self.profiles.is_empty() {
+            e["routeCatalog"] = json!("routes/catalog.json");
+        }
+        e
+    }
+    fn region(&mut self, region: &Value, prepared: &Value, client: &Client) -> Result<()> {
+        let k = id(region);
+        let dir = self.args.work.join("regions").join(k);
+        let data = dir.join("data");
+        fs::create_dir_all(&data)?;
+        self.progress("acquiring", k)?;
+        let source = retry(|| Input::describe(region, &dir, client), || self.check())?;
+        let key = digest(&json!([
+            "osm12-native-v1",
+            source.key,
+            prepared["regions"][k]["identity"]
+        ]));
+        let fresh = self.db["regions"][k]["corpusKey"] == key
+            && self
+                .corpus(k)
+                .metadata()
+                .is_ok_and(|m| Some(m.len()) == self.db["regions"][k]["bytes"].as_u64());
+        let mut ready = false;
+        if !self.args.roads_only && !fresh {
+            retry(|| source.acquire(client, self.reserve), || self.check())?;
+            ready = true;
+            room(&dir, self.reserve, source.size / 2)?;
+            let raw = data.join("places.partial.gz");
+            let marker = data.join("places.partial.json");
+            let meta = load(&marker, Value::Null)?;
+            let count = if meta["source"] == source.key
+                && raw
+                    .metadata()
+                    .is_ok_and(|m| Some(m.len()) == meta["bytes"].as_u64())
+            {
+                meta["docs"].as_u64().context("corrupt place checkpoint")?
+            } else {
+                self.progress("extracting", k)?;
+                remove(&marker)?;
+                remove(&raw)?;
+                let docs = extract::extract(&source.path, &raw)?;
+                save(
+                    &marker,
+                    &json!({"source":source.key,"docs":docs,"bytes":raw.metadata()?.len()}),
+                )?;
+                docs
+            };
+            self.check()?;
+            self.progress("enriching", k)?;
+            let corpus = self.pending(k);
+            let records: u64 = prepared["regions"][k]["sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["identity"]["records"].as_u64())
+                .sum();
+            let cache = std::env::var("ADDRESS_CANDIDATE_CACHE").as_deref() != Ok("0");
+            room(
+                &dir,
+                self.reserve,
+                raw.metadata()?
+                    .len()
+                    .saturating_add(count.saturating_mul(128))
+                    .saturating_add(records.saturating_mul(if cache { 256 } else { 180 })),
+            )?;
+            let has_sources = prepared["regions"][k]["sources"]
+                .as_array()
+                .is_some_and(|x| !x.is_empty());
+            // A legacy pending file is disposable only after its replacement is
+            // complete. Do not let a stale state record authorize different bytes.
+            if self.db["regions"][k]["pending"] == true {
+                self.db["regions"][k]["corpusKey"] = Value::Null;
+                self.checkpoint()?;
+            }
+            let summary = if has_sources {
+                rf_addresses::enrich_with_control(&raw, &corpus, region, prepared, &|| {
+                    self.expired()
+                })?
+            } else {
+                fs::rename(&raw, &corpus)?;
+                json!({"docs":count,"additionalSources":[]})
+            };
+            let row = &mut self.db["regions"][k];
+            row["pending"] = json!(true);
+            row["corpusKey"] = json!(key);
+            row["docs"] = summary["docs"].clone();
+            row["additionalSources"] = summary["additionalSources"].clone();
+            row["bytes"] = json!(corpus.metadata()?.len());
+            row["pbfLastModified"] = json!(source.modified);
+            row["pbfIdentity"] = json!(source.key);
+            row["enrichment"] = summary;
+            self.checkpoint()?;
+            remove(&raw)?;
+            remove(&marker)?;
+            if !cache && has_sources {
+                remove(&data.join("address-candidates.jsonl.gz.meta.json"))?;
+                remove(&data.join("address-candidates.jsonl.gz"))?;
+            }
+        }
+        if region["roadIndexes"] != false && !self.profiles.is_empty() {
+            let mut config = self.config["roadIndexes"].clone();
+            config["portalRegions"] = neighbors(region, &self.regions)?;
+            for profile in self.profiles.clone() {
+                self.check()?;
+                let path = format!("routes/{profile}/{k}");
+                let dest = self.root.join(&path);
+                let identity = digest(&json!(["rf-road-v1", source.key, profile, config]));
+                let row = &self.db["regions"][k]["roadIndexes"][&profile];
+                if row["builtFingerprint"] == identity && row["unavailable"] == true {
+                    continue;
+                }
+                let published = self.store.is_some() && row["uploadedFingerprint"] == identity;
+                if row["builtFingerprint"] != identity
+                    || (!published && !dest.join("manifest.json").is_file())
+                {
+                    self.progress("roads", &format!("{k}/{profile}"))?;
+                    if !ready {
+                        retry(|| source.acquire(client, self.reserve), || self.check())?;
+                        ready = true
+                    }
+                    room(&dir, self.reserve, source.size)?;
+                    let manifest = match stage(&dest, |tmp| {
+                        rf_roads::build(&source.path, tmp, &profile, &config)
+                    }) {
+                        Err(e) if e.is::<rf_roads::NoNetwork>() => {
+                            self.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"unavailable":true,"reason":e.to_string()});
+                            self.checkpoint()?;
+                            continue;
+                        }
+                        other => other?,
+                    };
+                    self.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"manifest":manifest,"neighbors":config["portalRegions"],"dataVersion":source.modified});
+                    self.checkpoint()?;
+                }
+                if let Some(store) = &self.store {
+                    if !published {
+                        store.tree(&dest, &path)?;
+                        self.db["regions"][k]["roadIndexes"][&profile]["uploadedFingerprint"] =
+                            json!(identity);
+                        self.checkpoint()?;
+                    }
+                    if !self.args.keep_artifacts {
+                        remove(&dest)?;
+                    }
+                }
+            }
+        }
+        if source.url.is_some() && !self.args.keep_artifacts {
+            remove(&source.path)?;
+            remove(&source.path.with_extension("identity"))?
+        }
+        Ok(())
+    }
+
+    fn catalog(&mut self) -> Result<()> {
+        if self.profiles.is_empty() {
+            return Ok(());
+        }
+        let mut indexes = vec![];
+        for r in &self.regions {
+            if r["roadIndexes"] == false {
+                continue;
+            }
+            let k = id(r);
+            for profile in &self.profiles {
+                let row = &self.db["regions"][k]["roadIndexes"][profile];
+                if row["unavailable"] == true {
+                    continue;
+                }
+                ensure!(
+                    row["builtFingerprint"].is_string()
+                        && row["manifest"]["format"] == "rfroutegraph-v1",
+                    "missing {k}/{profile} graph"
+                );
+                ensure!(
+                    self.store.is_none() || row["uploadedFingerprint"] == row["builtFingerprint"],
+                    "unpublished {k}/{profile} graph"
+                );
+                let mut src = json!({"dataVersion":row["dataVersion"]});
+                if let Some(g) = r["geofabrik"].as_str() {
+                    src["url"] = json!(format!("https://download.geofabrik.de/{g}-latest.osm.pbf"));
+                }
+                let mut v = json!({"region":k,"profile":profile,"base":format!("routes/{profile}/{k}/"),"bbox":r["bbox"],"manifest":row["manifest"],"portals":row["manifest"]["portals"],"source":src,"neighbors":row["neighbors"].as_array().into_iter().flatten().map(id).collect::<Vec<_>>()});
+                for f in ["groups", "countryCodes", "subdivisionCodes"] {
+                    if r[f].is_array() {
+                        v[f] = r[f].clone();
+                    }
+                }
+                indexes.push(v);
+            }
+        }
+        let catalog = json!({"format":"rangefind-route-catalog-v1","routeGraphFormat":"rfroutegraph-v1","portalFormat":"rfrouteportals-v2","coverage":"federated-regions","requiresAllStopsInOneRegion":false,"profiles":self.profiles,"indexes":indexes});
+        let key = "routes/catalog.json";
+        if let Some(store) = &self.store {
+            let prior = store.previous(key)?;
+            if let Some(data) = &prior.bytes {
+                let old: Value = serde_json::from_slice(data)?;
+                let new: HashSet<_> = indexes
+                    .iter()
+                    .map(|v| (v["region"].as_str(), v["profile"].as_str()))
+                    .collect();
+                for item in old["indexes"].as_array().context("bad road catalog")? {
+                    ensure!(
+                        new.contains(&(item["region"].as_str(), item["profile"].as_str())),
+                        "refusing to drop a published road graph"
+                    );
+                }
+            }
+            store.commit(key, serde_json::to_vec(&catalog)?, prior)?;
+            self.db["roadCatalogPublishedCount"] = json!(indexes.len());
+            self.db["roadCatalogPublishedAt"] = json!(now());
+            self.checkpoint()?;
+        }
+        save(&self.root.join(key), &catalog)
+    }
+    fn score(&mut self, inputs: &[(String, PathBuf)]) -> Result<(PathBuf, Value)> {
+        let base = self.work.join("stats");
+        let file = base.join("scoring-stats.json");
+        recover(&base)?;
+        // Both builders use rfdf-v1. Reuse the exact frozen baseline only
+        // for the same region set, analysis profile and acceptable drift.
+        let legacy = self.args.work.join("scoring-stats");
+        let candidate = if !file.exists() && !self.args.partial {
+            &legacy
+        } else {
+            &base
+        };
+        let old = load(&candidate.join("scoring-stats.json"), Value::Null)?;
+        let total: u64 = inputs
+            .iter()
+            .filter_map(|(k, _)| self.db["regions"][k]["docs"].as_u64())
+            .sum();
+        let old_total = old["total"].as_u64().unwrap_or_default();
+        let changed = old["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(id)
+            .ne(inputs.iter().map(|v| v.0.as_str()));
+        let drift = old_total.abs_diff(total) as f64 / (old_total.max(1) as f64);
+        if changed
+            || old["format"] != "rfscoringstats-v1"
+            || old["analysis"]
+                != json!({"profile":"multi-v1","languages":["en","fr"],"primary":"en","languageField":"","detect":true,"stemming":"light","stopwords":"default","foldDiacritics":true,"minLength":2})
+            || (self.args.force_stats && self.db["session"]["forcedStats"] != true)
+            || drift > self.config["statsDriftRatio"].as_f64().unwrap_or(0.1)
+            || !old["df_file"].as_str().is_some_and(|f| {
+                Path::new(f).file_name().and_then(|v| v.to_str()) == Some(f)
+                    && candidate.join(f).is_file()
+            })
+        {
+            ensure!(
+                self.args.regions.is_empty() || self.args.partial,
+                "global stats regeneration requires a complete run"
+            );
+            self.progress("scoring", "")?;
+            let summary = stage(&base, |tmp| {
+                rf_search::stats(inputs, tmp)?;
+                read(&tmp.join("scoring-stats.json"))
+            })?;
+            ensure!(
+                summary["total"] == total,
+                "stats do not match extracted total"
+            );
+            self.db["session"]["forcedStats"] = json!(true);
+            self.checkpoint()?;
+            Ok((file, summary))
+        } else {
+            Ok((candidate.join("scoring-stats.json"), old))
+        }
+    }
+    fn build(&mut self, region: &Value, stats: &Path, stats_key: &str) -> Result<PathBuf> {
+        let k = id(region);
+        let prefix = format!("shards/{k}");
+        let dest = self.root.join(&prefix);
+        recover(&dest)?;
+        let entry = &self.db["regions"][k];
+        let identity = digest(&json!([
+            "rf-native-search-v1",
+            entry["corpusKey"],
+            region,
+            stats_key
+        ]));
+        let published = self.store.is_some() && entry["uploadedFingerprint"] == identity;
+        let complete = dest.join("manifest.min.json").is_file()
+            && dest.join("_build/identity.json").is_file()
+            && read(&dest.join("_build/identity.json"))? == identity
+            && (published || entry["cleaned"] != true)
+            && ["terms.jsonl.gz", "suggest.jsonl.gz", "types.json"]
+                .iter()
+                .all(|name| dest.join("_build").join(name).is_file());
+        if !complete || entry["builtFingerprint"] != identity {
+            ensure!(
+                !self.args.finalize_only,
+                "stale shard during finalization: {k}"
+            );
+            let mut config = region.clone();
+            config["additionalSources"] = entry["additionalSources"].clone();
+            config["scoringStats"] = json!(stats);
+            config["meta"] = json!({"generator":"osm-rangefind-index-rust","generated_by":self.config["publisher"],"region":k,"data_version":entry["pbfLastModified"]});
+            if let Some(g) = region["geofabrik"].as_str() {
+                config["meta"]["source_url"] =
+                    json!(format!("https://download.geofabrik.de/{g}-latest.osm.pbf"));
+            }
+            for opt in ["maxGenerations", "maxDeletedRatio", "maxDeltaRatio"] {
+                config[opt] = self.config[opt].clone();
+            }
+            let remote = if let Some(store) = &self.store {
+                entry["builtFingerprint"].is_string()
+                    && entry["uploadedFingerprint"] == entry["builtFingerprint"]
+                    && entry["cleaned"] == true
+                    && dest.join("manifest.min.json").is_file()
+                    && store
+                        .previous(&format!("{prefix}/manifest.min.json"))?
+                        .bytes
+                        .as_deref()
+                        == Some(fs::read(dest.join("manifest.min.json"))?.as_slice())
+            } else {
+                false
+            };
+            config["remoteBase"] = json!(remote);
+            let schema = digest(&json!(["rf-native-search-v1", region, stats_key]));
+            let update = entry["schema"] == schema
+                && entry["pending"] == true
+                && entry["builtFingerprint"].is_string()
+                && (entry["cleaned"] != true || remote)
+                && load(&dest.join("_build/identity.json"), Value::Null)?
+                    == entry["builtFingerprint"];
+            let base = self.base(k);
+            let docs = entry["docs"].clone();
+            room(
+                &self.work,
+                self.reserve,
+                entry["bytes"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_mul(2)
+                    .max(docs.as_u64().unwrap_or(0).saturating_mul(800)),
+            )?;
+            self.progress("building", k)?;
+            let corpus = self.corpus(k);
+            stage(&dest, |tmp| {
+                let m = if update {
+                    rf_search::update(&dest, &base, &corpus, tmp, &config)?
+                } else {
+                    rf_search::build(&corpus, tmp, &config)?
+                };
+                ensure!(m["total"] == docs, "{k} shard lost documents");
+                save(&tmp.join("_build/identity.json"), &json!(identity))?;
+                Ok(m)
+            })?;
+            let entry = &mut self.db["regions"][k];
+            entry["builtFingerprint"] = json!(identity);
+            entry["schema"] = json!(schema);
+            entry["cleaned"] = json!(remote && update && !dest.join("docs/packs").is_dir());
+            entry["uploadedFingerprint"] = Value::Null;
+            self.checkpoint()?;
+        }
+        if self.store.is_some() {
+            if self.db["regions"][k]["uploadedFingerprint"] != identity {
+                self.progress("uploading", k)?;
+                self.store.as_ref().unwrap().tree(&dest, &prefix)?;
+                self.db["regions"][k]["uploadedFingerprint"] = json!(identity);
+                self.checkpoint()?;
+            }
+            if !self.args.keep_artifacts || self.args.prune {
+                let row = &self.db["regions"][k];
+                ensure!(
+                    row["builtFingerprint"] == identity && row["uploadedFingerprint"] == identity,
+                    "cleanup identity mismatch"
+                );
+                // Persist the pruning flag first so a killed cleanup cannot be mistaken
+                // for a complete local build on the next --no-upload invocation.
+                self.db["regions"][k]["cleaned"] = json!(true);
+                self.checkpoint()?;
+                prune_shard(&dest)?;
+            }
+        }
+        self.promote(k)?;
+        Ok(dest)
+    }
+    fn root_manifest(&mut self, paths: &[PathBuf], stats: &Value, ids: &[String]) -> Result<Value> {
+        let mut shards = vec![];
+        let mut total = 0u64;
+        let mut first = Value::Null;
+        for (r, path) in self.regions.iter().zip(paths) {
+            let k = id(r);
+            let m = read(&path.join("manifest.min.json"))?;
+            if first.is_null() {
+                first = m.clone()
+            }
+            ensure!(
+                m["analysis"] == first["analysis"],
+                "incompatible shard analysis"
+            );
+            let n = m["total"].as_u64().context("invalid shard total")?;
+            total += n;
+            let bbox = if r["bbox"].is_null() {
+                stats["inputs"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|s| id(s) == k))
+                    .map(|s| s["bbox"].clone())
+                    .unwrap_or(Value::Null)
+            } else {
+                r["bbox"].clone()
+            };
+            let mut s = json!({"id":k,"path":format!("shards/{k}/"),"manifest":"manifest.min.json","total":n,"bbox":bbox,"features":{}});
+            if r["groups"].is_array() {
+                s["groups"] = r["groups"].clone();
+            }
+            for key in ["facetSummaryUint32", "geoCapsules", "geoCategoryCells"] {
+                if m["features"][key] == true {
+                    s["features"][key] = json!(true);
+                }
+            }
+            shards.push(s);
+        }
+        let mut features = json!({"shards":true});
+        for key in ["facetSummaryUint32", "geoCapsules", "geoCategoryCells"] {
+            features[key] = json!(shards.iter().all(|s| s["features"][key] == true));
+        }
+        let mut meta = first["meta"].clone();
+        for key in ["region", "data_version", "source_url", "additional_sources"] {
+            meta.as_object_mut().unwrap().remove(key);
+        }
+        let mut root = json!({"format":"rangefind-sharded-v1","built_at":now(),"total":total,"shards":shards,"numbers":first["numbers"],"booleans":first["booleans"],"geo":first["geo"],"scoring_stats":{"total":stats["total"],"df_terms":stats["df_terms"]},"features":features,"meta":meta,"endpoints":self.endpoints()});
+        let key = digest(&json!([
+            ids.iter()
+                .map(|k| &self.db["regions"][k]["builtFingerprint"])
+                .collect::<Vec<_>>(),
+            self.args.no_text_routing,
+            self.args.no_suggest_routing,
+            self.args.no_category_lexicon
+        ]));
+        let cache = self.work.join("routing.json");
+        let cached = load(&cache, Value::Null)?;
+        let mut blocks = json!({});
+        if cached["identity"] == key
+            && cached["files"].as_array().is_some_and(|files| {
+                files
+                    .iter()
+                    .all(|f| f.as_str().is_some_and(|s| self.root.join(s).is_file()))
+            })
+        {
+            blocks = cached["blocks"].clone();
+        } else {
+            self.progress("routing", "")?;
+            let tmp = tempfile::Builder::new()
+                .prefix("root-")
+                .tempdir_in(&self.work)?;
+            if !self.args.no_text_routing {
+                blocks["text_routing"] = routing::text(tmp.path(), paths, ids, &first["analysis"])?;
+            }
+            if !self.args.no_suggest_routing {
+                if let Some(s) = routing::suggest(tmp.path(), paths, ids)? {
+                    blocks["suggest_routing"] = s;
+                }
+            }
+            if !self.args.no_category_lexicon {
+                blocks["category_lexicon"] = routing::categories(paths)?;
+            }
+            let mut files = vec![];
+            for prefix in ["text-routing", "authority"] {
+                let src = tmp.path().join(prefix);
+                if !src.exists() {
+                    continue;
+                }
+                // Hash-named objects coexist with the previous local root until promotion.
+                for f in walkdir::WalkDir::new(&src) {
+                    let f = f?;
+                    if f.file_type().is_file() {
+                        let rel = f.path().strip_prefix(tmp.path())?;
+                        files.push(rel.to_path_buf());
+                        let dest = self.root.join(rel);
+                        fs::create_dir_all(dest.parent().unwrap())?;
+                        fs::rename(f.path(), dest)?;
+                    }
+                }
+            }
+            files.sort();
+            save(
+                &cache,
+                &json!({"identity":key,"blocks":blocks,"files":files}),
+            )?;
+        }
+        root.as_object_mut()
+            .unwrap()
+            .extend(blocks.as_object().context("bad routing cache")?.clone());
+        Ok(root)
+    }
+    fn execute(&mut self) -> Result<()> {
+        let ids = self
+            .regions
+            .iter()
+            .map(|r| id(r).to_string())
+            .collect::<Vec<_>>();
+        let prior = if let Some(store) = &self.store {
+            let pair = (
+                store.previous("manifest.json")?,
+                store.previous("manifest.min.json")?,
+            );
+            store.verify_coverage(&pair.0, &ids)?;
+            store.verify_coverage(&pair.1, &ids)?;
+            ensure!(
+                pair.0.bytes.is_some() == pair.1.bytes.is_some(),
+                "incomplete remote root pair"
+            );
+            if let (Some(a), Some(b)) = (&pair.0.bytes, &pair.1.bytes) {
+                let a: Value = serde_json::from_slice(a)?;
+                let b: Value = serde_json::from_slice(b)?;
+                ensure!(
+                    a["shards"] == b["shards"]
+                        && a["total"] == b["total"]
+                        && a["built_at"] == b["built_at"],
+                    "inconsistent remote root pair"
+                );
+            }
+            Some(pair)
+        } else {
+            None
+        };
+        if !self.args.finalize_only {
+            self.progress("addresses", "")?;
+            ensure!(
+                self.args.address_sources.is_file()
+                    || (!self.args.reuse_cached
+                        && std::env::var_os("ADDRESS_SOURCES_CONFIG").is_none()
+                        && !self.args.work.join("address-sources").exists()),
+                "configured address source file is missing"
+            );
+            let mut sources = load(&self.args.address_sources, json!({"sources":[]}))?;
+            let signature = digest(&json!([
+                "native-v1",
+                self.config,
+                self.profiles,
+                sources,
+                self.args.roads_only,
+                self.args.regions,
+                self.args.no_upload,
+                self.args.force_stats
+            ]));
+            let resume = self.db["session"]["signature"] == signature;
+            if self.args.reuse_cached || resume {
+                sources["reuseCached"] = json!(true);
+            }
+            let prepared = if self.args.roads_only {
+                Value::Null
+            } else {
+                rf_addresses::prepare_with_control(
+                    &self.args.work,
+                    &sources,
+                    // Keep partition routing stable for an isolated subset test.
+                    self.config["regions"]
+                        .as_array()
+                        .context("missing source regions")?,
+                    &|| self.expired(),
+                )?
+            };
+            let versions = digest(&json!(ids
+                .iter()
+                .map(|k| &prepared["regions"][k]["identity"])
+                .collect::<Vec<_>>()));
+            if !resume || self.db["session"]["versions"] != versions {
+                self.db["session"] =
+                    json!({"signature":signature,"versions":versions,"startedAt":now(),"done":{}});
+                self.checkpoint()?;
+            }
+            let client = Client::builder()
+                .timeout(Duration::from_secs(7200))
+                .connect_timeout(Duration::from_secs(30))
+                .user_agent("osm-rangefind-index/0.1")
+                .build()?;
+            let mut failed = vec![];
+            for r in self.regions.clone() {
+                let k = id(&r);
+                let row = &self.db["regions"][k];
+                if self.db["session"]["done"][k] == true
+                    && (self.args.roads_only
+                        || (row["corpusKey"].is_string()
+                            && self
+                                .corpus(k)
+                                .metadata()
+                                .is_ok_and(|m| Some(m.len()) == row["bytes"].as_u64())))
+                    && (r["roadIndexes"] == false
+                        || self.profiles.iter().all(|p| {
+                            let graph = &row["roadIndexes"][p];
+                            graph["unavailable"] == true
+                                || (graph["builtFingerprint"].is_string()
+                                    && if self.store.is_some() {
+                                        graph["uploadedFingerprint"] == graph["builtFingerprint"]
+                                    } else {
+                                        self.root
+                                            .join(format!("routes/{p}/{k}/manifest.json"))
+                                            .is_file()
+                                    })
+                        }))
+                {
+                    continue;
+                }
+                if !self.selected(&r) {
+                    continue;
+                }
+                self.check()?;
+                if let Err(e) = self.region(&r, &prepared, &client) {
+                    self.check()?;
+                    room(&self.work, self.reserve, 0)?;
+                    eprintln!("{k} acquisition failed: {e:#}");
+                    failed.push(k.to_string());
+                    if failed.len() >= 5 {
+                        break;
+                    }
+                } else {
+                    self.db["session"]["done"][k] = json!(true);
+                    self.checkpoint()?;
+                }
+            }
+            ensure!(
+                failed.is_empty(),
+                "incomplete acquisition: {}",
+                failed.join(", ")
+            );
+        }
+        self.check()?;
+        if self.args.roads_only {
+            return self.catalog();
+        }
+        let inputs: Vec<_> = ids
+            .iter()
+            .map(|k| (k.to_string(), self.corpus(k)))
+            .collect();
+        for (k, path) in &inputs {
+            ensure!(
+                self.db["regions"][k]["corpusKey"].is_string()
+                    && path
+                        .metadata()
+                        .is_ok_and(|m| Some(m.len()) == self.db["regions"][k]["bytes"].as_u64()),
+                "incomplete corpus for {k}"
+            );
+        }
+        let (stats_file, stats) = self.score(&inputs)?;
+        let stats_key = digest(&stats);
+        let mut paths = vec![];
+        for region in self.regions.clone() {
+            self.check()?;
+            paths.push(self.build(&region, &stats_file, &stats_key)?);
+        }
+        self.check()?;
+        let root = self.root_manifest(&paths, &stats, &ids)?;
+        self.check()?;
+        self.catalog()?;
+        self.progress("publishing", "")?;
+        let mut discovery = json!({"format":"rangefind-discovery-v1","version":1,"endpoints":{"search":{"href":"../manifest.min.json","format":"rangefind-sharded-v1"},"status":{"href":"../status.json","schemaVersion":1}}});
+        if !self.profiles.is_empty() {
+            discovery["endpoints"]["routing"] = json!({"href":"../routes/catalog.json","format":"rangefind-route-catalog-v1","graphFormat":"rfroutegraph-v1","profiles":self.profiles});
+        }
+        let discovery_path = ".well-known/rangefind.json";
+        save(&self.root.join(discovery_path), &discovery)?;
+        if let (Some(store), Some(pair)) = (&self.store, prior) {
+            let remote = pair
+                .1
+                .bytes
+                .as_ref()
+                .map(|b| serde_json::from_slice::<Value>(b))
+                .transpose()?
+                .unwrap_or(Value::Null);
+            let inventory = read(&self.work.join("routing.json"))?;
+            let files: Vec<String> = serde_json::from_value(inventory["files"].clone())?;
+            for (field, prefix) in [
+                ("text_routing", "text-routing"),
+                ("suggest_routing", "authority"),
+            ] {
+                if !root[field].is_null() && root[field] != remote[field] {
+                    let keys = files
+                        .iter()
+                        .filter(|s| s.starts_with(&format!("{prefix}/")))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    ensure!(!keys.is_empty(), "missing {prefix} objects");
+                    store.upload_files(&self.root, &keys)?;
+                }
+            }
+            store.send(discovery_path, serde_json::to_vec(&discovery)?)?;
+            if Path::new("public/index.html").exists() {
+                store.send("index.html", fs::read("public/index.html")?)?;
+            }
+            self.check()?;
+            store.root(serde_json::to_vec(&root)?, pair)?;
+            self.db["publishedRoot"] =
+                json!({"shards":ids.len(),"documents":root["total"],"regionIds":ids});
+            self.db["rootPublishedAt"] = json!(now());
+            self.checkpoint()?;
+        }
+        for name in ["manifest.json", "manifest.min.json"] {
+            save(&self.root.join(name), &root)?;
+        }
+        if Path::new("public/index.html").is_file() {
+            bytes(
+                &self.root.join("index.html"),
+                &fs::read("public/index.html")?,
+            )?;
+        }
+        let inventory = read(&self.work.join("routing.json"))?;
+        let current: HashSet<String> = serde_json::from_value(inventory["files"].clone())?;
+        let committed = self.work.join("published-files.json");
+        let old: Vec<String> = serde_json::from_value(load(&committed, json!([]))?)?;
+        for key in old {
+            if !current.contains(&key)
+                && (key.starts_with("authority/") || key.starts_with("text-routing/"))
+                && Path::new(&key)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                let file = self.root.join(key);
+                if file.is_file() {
+                    fs::remove_file(file)?;
+                }
+            }
+        }
+        save(&committed, &inventory["files"])?;
+        if !self.args.partial
+            && !self.expired()
+            && self.deadline.is_none_or(|t| {
+                t.saturating_duration_since(Instant::now()) > Duration::from_secs(300)
+            })
+        {
+            let inputs = ids
+                .iter()
+                .map(|k| (k.clone(), self.base(k)))
+                .collect::<Vec<_>>();
+            if let Err(e) = canada::refresh(&inputs, &root, &self.root, self.store.as_ref()) {
+                eprintln!("retaining previous Canada places: {e:#}");
+            }
+        }
+        eprintln!(
+            "Completed {} shards, {} documents",
+            ids.len(),
+            root["total"]
+        );
+        Ok(())
+    }
+}
+
+pub fn lexicon(work: &Path, upload: bool, regions: &[String]) -> Result<()> {
+    ensure!(
+        regions.is_empty() || !upload,
+        "cannot publish a partial vocabulary"
+    );
+    let dir = work.join("public/rangefind");
+    let mut manifest = read(&dir.join("manifest.min.json"))?;
+    let mut selected = Vec::new();
+    let store = upload.then(Store::connect).transpose()?;
+    let mut prior = None;
+    if let Some(s) = &store {
+        let a = s.previous("manifest.json")?;
+        let b = s.previous("manifest.min.json")?;
+        for value in [&a, &b] {
+            let remote: Value =
+                serde_json::from_slice(value.bytes.as_deref().context("missing remote manifest")?)?;
+            ensure!(remote == manifest, "local and public roots differ");
+        }
+        prior = Some((a, b));
+    }
+    let mut seen = HashSet::new();
+    for r in manifest["shards"].as_array().context("missing shards")? {
+        let k = r["id"].as_str().context("missing id")?;
+        ensure!(valid_id(k) && seen.insert(k.to_string()), "invalid shard");
+        if !regions.is_empty() && !regions.iter().any(|id| id == k) {
+            continue;
+        }
+        let path = dir.join("shards").join(k);
+        let file = path.join("manifest.min.json");
+        ensure!(read(&file)?["total"] == r["total"], "stale local shard {k}");
+        if let Some(s) = &store {
+            let remote = s.previous(&format!("shards/{k}/manifest.min.json"))?;
+            ensure!(
+                remote.bytes.as_deref() == Some(fs::read(file)?.as_slice()),
+                "changed public shard {k}"
+            );
+        }
+        selected.push(path);
+    }
+    ensure!(
+        !selected.is_empty() && regions.iter().all(|k| seen.contains(k)),
+        "missing regions"
+    );
+    let artifact = routing::categories(&selected)?;
+    ensure!(
+        artifact["types"].as_array().is_some_and(|t| !t.is_empty()),
+        "empty vocabulary"
+    );
+    let stage = work.join("root-refresh");
+    if !regions.is_empty() {
+        return save(&stage.join("category_lexicon.partial.json"), &artifact);
+    }
+    manifest["category_lexicon"] = artifact;
+    for name in ["manifest.json", "manifest.min.json"] {
+        save(&stage.join(name), &manifest)?;
+    }
+    if let (Some(s), Some(pair)) = (store, prior) {
+        s.root(serde_json::to_vec(&manifest)?, pair)?;
+        for name in ["manifest.json", "manifest.min.json"] {
+            save(&dir.join(name), &manifest)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn run(args: &Options) -> Result<()> {
+    let config = read(&args.config)?;
+    let mut seen = HashSet::new();
+    let mut regions = config["regions"]
+        .as_array()
+        .context("missing regions")?
+        .clone();
+    for region in &regions {
+        let k = region["id"].as_str().context("missing region id")?;
+        ensure!(
+            valid_id(k) && seen.insert(k.to_string()),
+            "unsafe or duplicate region {k}"
+        );
+        region_box(region)?;
+    }
+    ensure!(
+        args.regions.iter().all(|k| seen.contains(k)),
+        "unknown region"
+    );
+    if args.partial && !args.regions.is_empty() {
+        regions.retain(|r| args.regions.iter().any(|s| s == id(r)))
+    }
+    ensure!(!regions.is_empty(), "no regions");
+    let roads = &config["roadIndexes"];
+    let profiles: Vec<String> =
+        if args.no_road_indexes || roads.is_null() || roads["enabled"] == false {
+            vec![]
+        } else if roads["profiles"].is_null() {
+            vec!["car".into()]
+        } else {
+            serde_json::from_value(roads["profiles"].clone())?
+        };
+    ensure!(
+        profiles
+            .iter()
+            .all(|s| matches!(s.as_str(), "car" | "bike" | "foot")),
+        "invalid profiles"
+    );
+    ensure!(
+        !args.roads_only || !profiles.is_empty(),
+        "no enabled road profiles"
+    );
+    let work = args.work.join("native-v1");
+    let root = args.work.join("public/rangefind");
+    fs::create_dir_all(&work)?;
+    fs::create_dir_all(&root)?;
+    let path = work.join("state.json");
+    ensure!(
+        !args.partial
+            || (!args.work.join("state.json").exists()
+                && (!path.exists() || read(&path)?["partial"] == true)),
+        "partial builds need an isolated --work"
+    );
+    let mut db = load(
+        &path,
+        json!({"schema":1,"regions":{},"partial":args.partial}),
+    )?;
+    ensure!(
+        args.partial || db["partial"] != true,
+        "partial working directory"
+    );
+    if !path.exists() && args.work.join("state.json").is_file() {
+        let old = read(&args.work.join("state.json"))?;
+        for field in [
+            "publishedRoot",
+            "rootPublishedAt",
+            "roadCatalogPublishedCount",
+            "roadCatalogPublishedAt",
+        ] {
+            db[field] = old[field].clone();
+        }
+    }
+    for entry in fs::read_dir(&work)? {
+        let f = entry?;
+        if f.file_type()?.is_dir() && f.file_name().to_string_lossy().starts_with("root-") {
+            remove(&f.path())?
+        }
+    }
+    ensure!(
+        db["schema"] == 1 && db["regions"].is_object(),
+        "unknown native state"
+    );
+    let reserve = std::env::var("INDEX_MIN_FREE_GIB")
+        .ok()
+        .map(|s| s.parse::<f64>())
+        .transpose()?
+        .or(config["minFreeGiB"].as_f64())
+        .unwrap_or(if args.no_upload { 1. } else { 24. });
+    ensure!(reserve.is_finite() && reserve >= 0., "invalid disk reserve");
+    let reserve = (reserve * 1073741824.) as u64;
+    room(&work, reserve, 0)?;
+    let store = if args.no_upload {
+        None
+    } else {
+        Some(Store::connect()?)
+    };
+    let mut job = Job {
+        args,
+        config,
+        regions,
+        profiles,
+        work,
+        root,
+        db,
+        store,
+        reserve,
+        deadline: args.limit()?,
+        last_status: None,
+    };
+    job.db["run"] =
+        json!({"status":"running","startedAt":now(),"pid":std::process::id(),"engine":"rust"});
+    let result = job.execute();
+    let paused = result.as_ref().err().is_some_and(|e| {
+        job.expired()
+            && e.chain().any(|x| {
+                let msg = x.to_string().to_lowercase();
+                [
+                    "interrupted",
+                    "deadline",
+                    "cancelled",
+                    "canceled",
+                    "stopped",
+                ]
+                .iter()
+                .any(|key| msg.contains(key))
+            })
+    });
+    let phase = if result.is_ok() {
+        job.db["session"] = Value::Null;
+        "complete"
+    } else if paused {
+        "paused"
+    } else {
+        "failed"
+    };
+    job.db["run"]["status"] = json!(phase);
+    job.db["run"]["finishedAt"] = json!(now());
+    job.progress(phase, "")?;
+    if paused {
+        eprintln!("Paused. Resume with the same command.");
+        return Ok(());
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+
+    #[test]
+    fn staging_failure_keeps_previous_output() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dest = tmp.path().join("shard");
+        save(&dest.join("marker"), &json!(42))?;
+        fs::rename(&dest, dest.with_extension("previous"))?;
+        assert!(stage(&dest, |d| {
+            save(&d.join("marker"), &json!(0))?;
+            anyhow::bail!("interrupted")
+        })
+        .is_err());
+        assert_eq!(read(&dest.join("marker"))?, 42);
+        assert!(!dest.with_extension("partial").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_prune_update_and_audit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut args = Options::parse_from(["osm-indexer", "--finalize-only"]);
+        args.work = tmp.path().to_owned();
+        let mut active = Options::parse_from(["osm-indexer"]);
+        active.work = args.work.clone();
+        let region = json!({"id":"quebec","bbox":[45.,-74.,46.,-73.]});
+        let mut job = Job {
+            args: &active,
+            config: json!({}),
+            regions: vec![region.clone()],
+            profiles: vec![],
+            root: args.work.join("public"),
+            work: args.work.join("native-v1"),
+            db: json!({"schema":1,"regions":{},"run":{}}),
+            store: Some(Store::new(
+                std::sync::Arc::new(object_store::memory::InMemory::new()),
+                "test",
+            )?),
+            reserve: 0,
+            deadline: None,
+            last_status: None,
+        };
+        fs::create_dir_all(job.data("quebec"))?;
+        fs::create_dir_all(&job.work)?;
+        let shard = job.root.join("shards/quebec");
+        for (n, name) in ["Rose", "Lilas"].into_iter().enumerate() {
+            job.args = &active;
+            let path = job.pending("quebec");
+            let mut w = GzEncoder::new(File::create(&path)?, Compression::fast());
+            for i in 0..12 {
+                let doc = json!({"id":format!("node/{i}"),"name":if i==0{name}else{"Montréal"},"search_name":if i==0{name}else{"Montréal"},"category":"place","type":"city","geo_lat":45.5,"geo_lon":-73.5,"lat":45.5,"lon":-73.5,"prominence":10,"population":10000});
+                writeln!(w, "{doc}")?;
+            }
+            w.finish()?;
+            let row = &mut job.db["regions"]["quebec"];
+            row["pending"] = json!(true);
+            row["corpusKey"] = json!(name);
+            row["docs"] = json!(12);
+            row["bytes"] = json!(path.metadata()?.len());
+            let (stats, summary) = job.score(&[("quebec".into(), path)])?;
+            job.build(&region, &stats, &digest(&summary))?;
+            assert!(job.base("quebec").exists());
+            assert!(!job.pending("quebec").exists());
+            assert!(!shard.join("docs/packs").exists());
+            assert!(shard.join("docs/id-map.jsonl.gz").exists());
+            job.args = &args;
+            job.execute()?;
+            let store = job.store.as_ref().unwrap();
+            assert!(store
+                .previous("shards/quebec/_build/types.json")?
+                .bytes
+                .is_none());
+            let root = store.previous("manifest.min.json")?.bytes.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&root)?["total"], 12);
+            let audit = gc::run(
+                store,
+                "test",
+                false,
+                7,
+                &tmp.path().join("gc.json"),
+                &tmp.path().join("report.json"),
+            )?;
+            assert_eq!(audit["eligibleObjects"], 0);
+            if n == 0 {
+                assert_eq!(audit["pendingObjects"], 0);
+            } else {
+                assert!(shard.join("gen-0001/docs/id-map.jsonl.gz").is_file());
+                assert_eq!(
+                    read(&shard.join("manifest.min.json"))?["generations"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    2
+                );
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,23 @@
+name: Native indexer
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --release -- -D warnings
+      - run: cargo test --locked --workspace --release
+      - run: cargo build --locked --release
+      - run: env PATH=/no-executables ./target/release/osm-indexer --version
+      - run: npm ci && npm test
+        working-directory: .
+      - run: node search/tests/reader.mjs

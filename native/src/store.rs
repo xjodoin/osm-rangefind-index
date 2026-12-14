@@ -1,0 +1,265 @@
+//! Immutable packs go first. Only promote a manifest when its dependencies
+//! are durable. Compare-and-swap short public roots against the observed ETag.
+use anyhow::{ensure, Context, Result};
+use object_store::{
+    aws::AmazonS3Builder, path::Path as Key, Attribute, Attributes, ObjectStore, PutMode,
+    PutOptions, UpdateVersion,
+};
+use rayon::prelude::*;
+use serde_json::Value;
+use std::{env, fs, path::Path, sync::Arc};
+use tokio::runtime::Runtime;
+use walkdir::WalkDir;
+
+pub struct Store {
+    pub(crate) backend: Arc<dyn ObjectStore>,
+    pub(crate) prefix: Key,
+    pub(crate) rt: Runtime,
+    pool: rayon::ThreadPool,
+}
+pub struct Previous {
+    pub bytes: Option<Vec<u8>>,
+    mode: PutMode,
+}
+impl Store {
+    pub fn connect() -> Result<Self> {
+        let env = |k: &str| {
+            env::var(k)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .with_context(|| format!("Missing {k}"))
+        };
+        let endpoint = env("R2_ENDPOINT")?;
+        ensure!(
+            endpoint.starts_with("https://"),
+            "R2 endpoint must be HTTPS"
+        );
+        let backend = AmazonS3Builder::new()
+            .with_bucket_name(env("R2_BUCKET")?)
+            .with_endpoint(endpoint)
+            .with_region("auto")
+            .with_virtual_hosted_style_request(false)
+            .with_access_key_id(env("R2_ACCESS_KEY_ID")?)
+            .with_secret_access_key(env("R2_SECRET_ACCESS_KEY")?)
+            .build()?;
+        let prefix = env::var("R2_PREFIX").unwrap_or_default();
+        Self::new(Arc::new(backend), prefix.trim_matches('/'))
+    }
+    pub(crate) fn new(backend: Arc<dyn ObjectStore>, prefix: &str) -> Result<Self> {
+        let n = env::var("R2_REQUEST_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build()?;
+        Ok(Self {
+            backend,
+            prefix: Key::parse(prefix)?,
+            rt,
+            pool,
+        })
+    }
+    pub(crate) fn key(&self, path: &str) -> Result<Key> {
+        ensure!(
+            !path.starts_with('/') && !path.is_empty() && !path.contains('\\'),
+            "Invalid object path"
+        );
+        let p = Key::parse(path)?;
+        Ok(if self.prefix.as_ref().is_empty() {
+            p
+        } else {
+            Key::parse(format!("{}/{}", self.prefix, p))?
+        })
+    }
+    pub fn previous(&self, key: &str) -> Result<Previous> {
+        let path = self.key(key)?;
+        self.rt.block_on(async {
+            match self.backend.get(&path).await {
+                Ok(r) => {
+                    let tag = r.meta.e_tag.clone().context("Missing object ETag")?;
+                    Ok(Previous {
+                        bytes: Some(r.bytes().await?.to_vec()),
+                        mode: PutMode::Update(UpdateVersion {
+                            e_tag: Some(tag),
+                            version: None,
+                        }),
+                    })
+                }
+                Err(object_store::Error::NotFound { .. }) => Ok(Previous {
+                    bytes: None,
+                    mode: PutMode::Create,
+                }),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+    fn put(&self, path: &str, data: Vec<u8>, mode: PutMode) -> Result<()> {
+        crate::running()?;
+        let key = self.key(path)?;
+        let mut attributes = Attributes::new();
+        let content = if path.ends_with(".json") {
+            "application/json"
+        } else if path.ends_with(".html") {
+            "text/html; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        };
+        attributes.insert(Attribute::ContentType, content.into());
+        let immutable = (path.ends_with(".bin") || path.ends_with(".bin.gz"))
+            && path
+                .split('.')
+                .any(|s| s.len() >= 24 && s.bytes().all(|c| c.is_ascii_hexdigit()));
+        attributes.insert(
+            Attribute::CacheControl,
+            if immutable {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            }
+            .into(),
+        );
+        self.rt
+            .block_on(self.backend.put_opts(
+                &key,
+                data.into(),
+                PutOptions {
+                    mode,
+                    attributes,
+                    ..Default::default()
+                },
+            ))
+            .with_context(|| format!("Uploading {path}"))?;
+        Ok(())
+    }
+    pub fn commit(&self, path: &str, data: Vec<u8>, before: Previous) -> Result<()> {
+        if before.bytes.as_deref() == Some(data.as_slice()) {
+            return Ok(());
+        }
+        self.put(path, data, before.mode)
+    }
+    pub fn send(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        self.put(path, data, PutMode::Overwrite)
+    }
+    pub fn upload_files(&self, dir: &Path, keys: &[String]) -> Result<()> {
+        self.pool.install(|| {
+            keys.par_iter().try_for_each(|key| {
+                self.key(key)?;
+                self.send(key, fs::read(dir.join(key))?)
+            })
+        })
+    }
+    pub fn tree(&self, dir: &Path, prefix: &str) -> Result<()> {
+        let mut files = Vec::new();
+        let mut manifests = Vec::new();
+        for item in WalkDir::new(dir)
+            .into_iter()
+            .filter_entry(|e| e.file_name() != "_build")
+        {
+            let file = item?;
+            ensure!(!file.file_type().is_symlink(), "symlink inside output");
+            if !file.file_type().is_file() {
+                continue;
+            }
+            let relative = file
+                .path()
+                .strip_prefix(dir)?
+                .to_str()
+                .context("invalid output name")?
+                .replace('\\', "/");
+            let key = format!("{prefix}/{relative}");
+            let f = (file.path().to_owned(), key);
+            if relative.ends_with(".json") {
+                let order = match relative.as_str() {
+                    "manifest.min.json" => 2,
+                    "manifest.json" => 1,
+                    _ => 0,
+                };
+                manifests.push((order, f));
+            } else {
+                files.push(f);
+            }
+        }
+        ensure!(!files.is_empty(), "no content in {}", dir.display());
+        self.pool.install(|| {
+            files
+                .par_iter()
+                .try_for_each(|(p, k)| self.send(k, fs::read(p)?))
+        })?;
+        manifests.sort_by_key(|(n, _)| *n);
+        for (_, (p, k)) in manifests {
+            self.send(&k, fs::read(p)?)?;
+        }
+        Ok(())
+    }
+    pub fn root(&self, bytes: Vec<u8>, before: (Previous, Previous)) -> Result<()> {
+        let (full, compact) = before;
+        let old = full.bytes.clone();
+        self.commit("manifest.json", bytes.clone(), full)?;
+        if let Err(err) = self.commit("manifest.min.json", bytes.clone(), compact) {
+            // Roll back only our own write. A concurrent successful publisher wins.
+            let current = self.previous("manifest.json")?;
+            if current.bytes.as_ref() == Some(&bytes) {
+                if let Some(old) = old {
+                    self.commit("manifest.json", old, current)?;
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+    pub fn verify_coverage(&self, previous: &Previous, ids: &[String]) -> Result<()> {
+        if let Some(data) = &previous.bytes {
+            let manifest: Value = serde_json::from_slice(data)?;
+            let shards = manifest["shards"]
+                .as_array()
+                .context("invalid remote manifest")?;
+            for shard in shards {
+                let id = shard["id"].as_str().context("invalid public shard")?;
+                ensure!(
+                    ids.iter().any(|s| s == id),
+                    "refusing to drop live shard {id}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn memory() -> Store {
+        Store::new(Arc::new(object_store::memory::InMemory::new()), "index").unwrap()
+    }
+    #[test]
+    fn root_rollback_after_stale_etag() {
+        let s = memory();
+        for k in ["manifest.json", "manifest.min.json"] {
+            s.send(k, b"old".to_vec()).unwrap();
+        }
+        let before = (
+            s.previous("manifest.json").unwrap(),
+            s.previous("manifest.min.json").unwrap(),
+        );
+        s.send("manifest.min.json", b"newer".to_vec()).unwrap();
+        assert!(s.root(b"new".to_vec(), before).is_err());
+        assert_eq!(s.previous("manifest.json").unwrap().bytes.unwrap(), b"old");
+        assert_eq!(
+            s.previous("manifest.min.json").unwrap().bytes.unwrap(),
+            b"newer"
+        );
+    }
+    #[test]
+    fn reject_traversal_and_lost_coverage() {
+        let s = memory();
+        assert!(s.key("a/../b").is_err());
+        s.send("root", br#"{"shards":[{"id":"quebec"}]}"#.to_vec())
+            .unwrap();
+        assert!(s
+            .verify_coverage(&s.previous("root").unwrap(), &["ontario".to_owned()])
+            .is_err());
+    }
+}
