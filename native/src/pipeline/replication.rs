@@ -284,17 +284,14 @@ impl Transfer<'_> {
 // endpoints only nominate bytes for reuse, the final checksum decides.
 fn plan(data: &[u8], start: usize, probes: &[u8]) -> Vec<Option<usize>> {
     let mut result = Vec::new();
-    for (i, pair) in probes
-        .chunks_exact(SAMPLE)
-        .zip(probes.chunks_exact(SAMPLE).skip(1))
-        .enumerate()
-    {
+    let (samples, _) = probes.as_chunks::<SAMPLE>();
+    for (i, pair) in samples.windows(2).enumerate() {
         let offset = start + i * STEP;
         let left = offset.saturating_sub(2 * STEP).min(data.len());
         let right = (offset + 2 * STEP + SAMPLE).min(data.len());
-        let at = memchr::memmem::find(&data[left..right], pair.0)
+        let at = memchr::memmem::find(&data[left..right], &pair[0])
             .map(|p| p + left)
-            .filter(|p| data.get(p + STEP..p + STEP + SAMPLE) == Some(pair.1));
+            .filter(|p| data.get(p + STEP..p + STEP + SAMPLE) == Some(&pair[1]));
         result.push(at);
     }
     result
