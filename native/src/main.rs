@@ -90,6 +90,9 @@ struct Options {
     address_sources: PathBuf,
     #[arg(long, value_delimiter = ',')]
     regions: Vec<String>,
+    /// Maximum concurrent region builds. Two enables adaptive pairing on Linux.
+    #[arg(long, env = "INDEX_REGION_WORKERS", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
+    region_workers: u32,
     /// Parallel region downloads (defaults to acquisitionConcurrency).
     #[arg(long, env = "INDEX_DOWNLOAD_WORKERS", value_parser = clap::value_parser!(u32).range(1..=8))]
     download_workers: Option<u32>,

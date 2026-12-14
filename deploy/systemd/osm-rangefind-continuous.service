@@ -10,7 +10,7 @@ User=ubuntu
 Group=ubuntu
 WorkingDirectory=/srv/osm-rangefind-index
 Environment=INDEX_LOG_FILE=logs/continuous.log
-ExecStart=/srv/osm-rangefind-index/scripts/nightly.sh --download-workers 4
+ExecStart=/srv/osm-rangefind-index/scripts/nightly.sh --region-workers 2 --download-workers 4
 ExecStartPost=/usr/bin/rm -f /srv/osm-rangefind-index/work/native-v1/continuous.request
 TimeoutStartSec=infinity
 TimeoutStopSec=15min

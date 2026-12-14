@@ -91,8 +91,8 @@ throughput with deterministic synthetic country/subdivision overlap. Use
 `-- --jobs N --rows-per-job N --parallelism N --network-delay-ms N` to model a
 specific host or source profile.
 
-The native runner finishes one region at a time, sharing a downloaded PBF
-across all enabled profiles. Address workers and R2 transfers have bounded
+The native runner can build two small regions at a time. Each region
+shares a single downloaded PBF across all enabled profiles. Address workers and R2 transfers have bounded
 parallelism. The launcher defaults to `ADDRESS_CANDIDATE_CACHE=0` to avoid
 a second compressed copy of civic data. This trades some CPU for disk
 space. After a successful enrichment it retires that region's old candidate
@@ -107,7 +107,7 @@ already local, extracts a turn-aware OSM road graph in Rust,
 builds a CRP/MLD index, uploads its immutable packs, and only then publishes
 its `manifest.json`. The source graph, build-only node order, route index, and
 PBF are removed after a durable upload. R2 therefore retains only the files a
-client can request; local disk remains bounded to the active region.
+client can request. Each region releases its temporary files independently.
 
 The shipped production configuration enables `car`, `bike`, and `foot`, with
 an independent graph for each travel profile. Turn restrictions, one-way
@@ -208,9 +208,26 @@ The native indexer reads `acquisitionConcurrency` from the regions file (four
 for production). Override it with `--download-workers 1..8` or
 `INDEX_DOWNLOAD_WORKERS`. Workers fetch one PBF each and wait for the indexer
 to take it before fetching another. The next ready region can start while
-larger files are still downloading. Extraction, enrichment, road graphs and
-publication remain under one checkpoint writer. Changing the worker count
-or deadline preserves the active session.
+larger files are still downloading. On a graceful pause the downloader can
+retain a partial PBF. It checks the resumed range, modification time and
+complete file against the provider checksum before accepting it. Failed
+validation discards the partial file and starts a fresh download.
+
+The Linux services pass `--region-workers 2` for adaptive indexing. A manual
+run defaults to one worker. Use `--region-workers 1` or `INDEX_REGION_WORKERS`
+to choose the limit. Extraction, enrichment and road building can overlap
+for PBFs up to 256 MiB with at most four million provider records each.
+Search shard builds can overlap for compressed corpora up to 192 MiB and
+two million documents each. Larger jobs run alone. A second worker requires
+at least 8 GiB available memory and 8 GiB of disk headroom above the reserve
+and outstanding reservations. Missing host memory metrics disable pairing.
+Actual peak usage depends on region contents.
+
+The workers share one checkpoint writer, disk budget and upload pool.
+`run.activeRegions` in `work/native-v1/state.json` shows concurrent stages.
+Scoring waits for acquisition. Routing and root publication wait for all
+shards and retain configured order. Changing worker counts or deadlines
+preserves the active session.
 
 For one full rebuild without a time limit, first let the active job stop at a
 checkpoint and confirm the launcher lock is free. Install both services,

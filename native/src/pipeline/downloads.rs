@@ -1,5 +1,5 @@
-//! Bounded read-ahead. Each worker holds at most one region. Only the
-//! consumer mutates the checkpoint, builds artifacts and writes to R2.
+//! Bounded read-ahead. Each downloader holds at most one region and
+//! hands it to the build scheduler before requesting another.
 use super::*;
 use std::sync::{mpsc, Mutex};
 
@@ -41,6 +41,11 @@ pub(super) fn stream<T: Send, U: Send>(
 pub(super) struct Budget(Mutex<u64>);
 
 impl Budget {
+    pub(super) fn available(&self, dir: &Path, reserve: u64, extra: u64) -> bool {
+        let pending = self.0.lock().unwrap();
+        room(dir, reserve.saturating_add(*pending), extra).is_ok()
+    }
+
     // Keep the full size reserved until the rename. This can overestimate
     // space during a transfer, but two workers cannot claim the same bytes.
     pub(super) fn with_room<T>(

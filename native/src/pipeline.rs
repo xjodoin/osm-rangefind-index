@@ -1,8 +1,11 @@
 //! Durable stage transitions. Never advance a fingerprint before the output
 //! is closed and installed, or an upload identity before its manifest lands.
 mod downloads;
+mod parallel;
+mod resume;
 use crate::{store::Store, *};
 use downloads::{Budget, Graph, Ready, Task};
+use parallel::Workers;
 use reqwest::{
     blocking::Client,
     header::{CONTENT_LENGTH, ETAG, LAST_MODIFIED},
@@ -256,6 +259,14 @@ impl Input {
         budget.with_room(base, reserve, self.size, || {
             let k = base.file_name().unwrap().to_string_lossy();
             eprintln!("[{}] downloading {k} ({} bytes)", now(), self.size);
+            match self.resume(client, url, check) {
+                Ok(true) => return save(&marker, &json!(self.key)),
+                Ok(false) => (),
+                Err(e) => {
+                    check()?;
+                    eprintln!("Restarting {k} download after failed resume: {e}");
+                }
+            }
             let started = Instant::now();
             let mut part = tempfile::NamedTempFile::new_in(base)?;
             let mut r = client.get(url).send()?.error_for_status()?;
@@ -273,7 +284,12 @@ impl Input {
             let mut buf = vec![0u8; 512 * 1024];
             let mut received = 0u64;
             loop {
-                check()?;
+                if let Err(e) = check() {
+                    if received > 0 && received < self.size {
+                        part.persist(self.resume_path())?;
+                    }
+                    return Err(e);
+                }
                 let n = r.read(&mut buf)?;
                 if n == 0 {
                     break;
@@ -307,7 +323,7 @@ struct Job<'a> {
     root: PathBuf,
     work: PathBuf,
     db: Value,
-    store: Option<Store>,
+    store: Option<std::sync::Arc<Store>>,
     reserve: u64,
     deadline: Option<Instant>,
     last_status: Option<Instant>,
@@ -418,13 +434,26 @@ impl Job<'_> {
         }
         e
     }
-    fn region(
-        &mut self,
-        region: &Value,
-        prepared: &Value,
-        input: Ready,
-        budget: &Budget,
-    ) -> Result<()> {
+}
+fn address_records(prepared: &Value, k: &str) -> u64 {
+    prepared["regions"][k]["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["identity"]["records"].as_u64())
+        .fold(0, u64::saturating_add)
+}
+impl Workers<'_, '_> {
+    fn check(&self) -> Result<()> {
+        running()?;
+        ensure!(!self.expired(), "deadline reached, checkpoint retained");
+        Ok(())
+    }
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d) || STOP.load(Ordering::Relaxed)
+    }
+    fn region(&self, region: &Value, prepared: &Value, input: Ready) -> Result<()> {
+        let budget = &self.budget;
         let Ready {
             source,
             key,
@@ -461,13 +490,8 @@ impl Job<'_> {
             };
             self.check()?;
             self.progress("enriching", k)?;
-            let corpus = self.pending(k);
-            let records: u64 = prepared["regions"][k]["sources"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s["identity"]["records"].as_u64())
-                .sum();
+            let corpus = self.lock().pending(k);
+            let records = address_records(prepared, k);
             let cache = std::env::var("ADDRESS_CANDIDATE_CACHE").as_deref() != Ok("0");
             let extra = raw
                 .metadata()?
@@ -479,9 +503,12 @@ impl Job<'_> {
                 .is_some_and(|x| !x.is_empty());
             // A legacy pending file is disposable only after its replacement is
             // complete. Do not let a stale state record authorize different bytes.
-            if self.db["regions"][k]["pending"] == true {
-                self.db["regions"][k]["corpusKey"] = Value::Null;
-                self.checkpoint()?;
+            {
+                let mut job = self.lock();
+                if job.db["regions"][k]["pending"] == true {
+                    job.db["regions"][k]["corpusKey"] = Value::Null;
+                    job.checkpoint()?;
+                }
             }
             let summary = if has_sources {
                 budget.with_room(&dir, self.reserve, extra, || {
@@ -493,16 +520,19 @@ impl Job<'_> {
                 fs::rename(&raw, &corpus)?;
                 json!({"docs":count,"additionalSources":[]})
             };
-            let row = &mut self.db["regions"][k];
-            row["pending"] = json!(true);
-            row["corpusKey"] = json!(key);
-            row["docs"] = summary["docs"].clone();
-            row["additionalSources"] = summary["additionalSources"].clone();
-            row["bytes"] = json!(corpus.metadata()?.len());
-            row["pbfLastModified"] = json!(source.modified);
-            row["pbfIdentity"] = json!(source.key);
-            row["enrichment"] = summary;
-            self.checkpoint()?;
+            {
+                let mut job = self.lock();
+                let row = &mut job.db["regions"][k];
+                row["pending"] = json!(true);
+                row["corpusKey"] = json!(key);
+                row["docs"] = summary["docs"].clone();
+                row["additionalSources"] = summary["additionalSources"].clone();
+                row["bytes"] = json!(corpus.metadata()?.len());
+                row["pbfLastModified"] = json!(source.modified);
+                row["pbfIdentity"] = json!(source.key);
+                row["enrichment"] = summary;
+                job.checkpoint()?;
+            }
             remove(&raw)?;
             remove(&marker)?;
             if !cache && has_sources {
@@ -528,21 +558,24 @@ impl Job<'_> {
                     })
                 }) {
                     Err(e) if e.is::<rf_roads::NoNetwork>() => {
-                        self.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"unavailable":true,"reason":e.to_string()});
-                        self.checkpoint()?;
+                        let mut job = self.lock();
+                        job.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"unavailable":true,"reason":e.to_string()});
+                        job.checkpoint()?;
                         continue;
                     }
                     other => other?,
                 };
-                self.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"manifest":manifest,"neighbors":config["portalRegions"],"dataVersion":source.modified});
-                self.checkpoint()?;
+                let mut job = self.lock();
+                job.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"manifest":manifest,"neighbors":config["portalRegions"],"dataVersion":source.modified});
+                job.checkpoint()?;
             }
             if let Some(store) = &self.store {
                 if !published {
                     store.tree(&dest, &path)?;
-                    self.db["regions"][k]["roadIndexes"][&profile]["uploadedFingerprint"] =
+                    let mut job = self.lock();
+                    job.db["regions"][k]["roadIndexes"][&profile]["uploadedFingerprint"] =
                         json!(identity);
-                    self.checkpoint()?;
+                    job.checkpoint()?;
                 }
                 if !self.args.keep_artifacts {
                     remove(&dest)?;
@@ -550,12 +583,14 @@ impl Job<'_> {
             }
         }
         if source.url.is_some() && !self.args.keep_artifacts {
+            remove(&source.resume_path())?;
             remove(&source.path)?;
             remove(&source.path.with_extension("identity"))?
         }
         Ok(())
     }
-
+}
+impl Job<'_> {
     fn catalog(&mut self) -> Result<()> {
         if self.profiles.is_empty() {
             return Ok(());
@@ -673,12 +708,14 @@ impl Job<'_> {
             Ok((candidate.join("scoring-stats.json"), old))
         }
     }
-    fn build(&mut self, region: &Value, stats: &Path, stats_key: &str) -> Result<PathBuf> {
+}
+impl Workers<'_, '_> {
+    fn build(&self, region: &Value, stats: &Path, stats_key: &str) -> Result<PathBuf> {
         let k = id(region);
         let prefix = format!("shards/{k}");
         let dest = self.root.join(&prefix);
         recover(&dest)?;
-        let entry = &self.db["regions"][k];
+        let entry = self.lock().db["regions"][k].clone();
         let identity = digest(&json!([
             "rf-native-search-v1",
             entry["corpusKey"],
@@ -701,13 +738,13 @@ impl Job<'_> {
             let mut config = region.clone();
             config["additionalSources"] = entry["additionalSources"].clone();
             config["scoringStats"] = json!(stats);
-            config["meta"] = json!({"generator":"osm-rangefind-index-rust","generated_by":self.config["publisher"],"region":k,"data_version":entry["pbfLastModified"]});
+            config["meta"] = json!({"generator":"osm-rangefind-index-rust","generated_by":self.lock().config["publisher"],"region":k,"data_version":entry["pbfLastModified"]});
             if let Some(g) = region["geofabrik"].as_str() {
                 config["meta"]["source_url"] =
                     json!(format!("https://download.geofabrik.de/{g}-latest.osm.pbf"));
             }
             for opt in ["maxGenerations", "maxDeletedRatio", "maxDeltaRatio"] {
-                config[opt] = self.config[opt].clone();
+                config[opt] = self.lock().config[opt].clone();
             }
             let remote = if let Some(store) = &self.store {
                 entry["builtFingerprint"].is_string()
@@ -730,59 +767,64 @@ impl Job<'_> {
                 && (entry["cleaned"] != true || remote)
                 && load(&dest.join("_build/identity.json"), Value::Null)?
                     == entry["builtFingerprint"];
-            let base = self.base(k);
+            let base = self.lock().base(k);
             let docs = entry["docs"].clone();
-            room(
-                &self.work,
-                self.reserve,
-                entry["bytes"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .saturating_mul(2)
-                    .max(docs.as_u64().unwrap_or(0).saturating_mul(800)),
-            )?;
+            let extra = entry["bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_mul(2)
+                .max(docs.as_u64().unwrap_or(0).saturating_mul(800));
             self.progress("building", k)?;
-            let corpus = self.corpus(k);
-            stage(&dest, |tmp| {
-                let m = if update {
-                    rf_search::update(&dest, &base, &corpus, tmp, &config)?
-                } else {
-                    rf_search::build(&corpus, tmp, &config)?
-                };
-                ensure!(m["total"] == docs, "{k} shard lost documents");
-                save(&tmp.join("_build/identity.json"), &json!(identity))?;
-                Ok(m)
-            })?;
-            let entry = &mut self.db["regions"][k];
+            let corpus = self.lock().corpus(k);
+            self.budget
+                .with_room(&self.args.work, self.reserve, extra, || {
+                    stage(&dest, |tmp| {
+                        let m = if update {
+                            rf_search::update(&dest, &base, &corpus, tmp, &config)?
+                        } else {
+                            rf_search::build(&corpus, tmp, &config)?
+                        };
+                        ensure!(m["total"] == docs, "{k} shard lost documents");
+                        save(&tmp.join("_build/identity.json"), &json!(identity))?;
+                        Ok(m)
+                    })
+                })?;
+            let mut job = self.lock();
+            let entry = &mut job.db["regions"][k];
             entry["builtFingerprint"] = json!(identity);
             entry["schema"] = json!(schema);
             entry["cleaned"] = json!(remote && update && !dest.join("docs/packs").is_dir());
             entry["uploadedFingerprint"] = Value::Null;
-            self.checkpoint()?;
+            job.checkpoint()?;
         }
-        if self.store.is_some() {
-            if self.db["regions"][k]["uploadedFingerprint"] != identity {
+        if let Some(store) = &self.store {
+            if self.lock().db["regions"][k]["uploadedFingerprint"] != identity {
                 self.progress("uploading", k)?;
-                self.store.as_ref().unwrap().tree(&dest, &prefix)?;
-                self.db["regions"][k]["uploadedFingerprint"] = json!(identity);
-                self.checkpoint()?;
+                store.tree(&dest, &prefix)?;
+                let mut job = self.lock();
+                job.db["regions"][k]["uploadedFingerprint"] = json!(identity);
+                job.checkpoint()?;
             }
             if !self.args.keep_artifacts || self.args.prune {
-                let row = &self.db["regions"][k];
+                let mut job = self.lock();
+                let row = &job.db["regions"][k];
                 ensure!(
                     row["builtFingerprint"] == identity && row["uploadedFingerprint"] == identity,
                     "cleanup identity mismatch"
                 );
                 // Persist the pruning flag first so a killed cleanup cannot be mistaken
                 // for a complete local build on the next --no-upload invocation.
-                self.db["regions"][k]["cleaned"] = json!(true);
-                self.checkpoint()?;
+                job.db["regions"][k]["cleaned"] = json!(true);
+                job.checkpoint()?;
+                drop(job);
                 prune_shard(&dest)?;
             }
         }
-        self.promote(k)?;
+        self.lock().promote(k)?;
         Ok(dest)
     }
+}
+impl Job<'_> {
     fn root_manifest(&mut self, paths: &[PathBuf], stats: &Value, ids: &[String]) -> Result<Value> {
         let mut shards = vec![];
         let mut total = 0u64;
@@ -986,10 +1028,8 @@ impl Job<'_> {
                 .iter()
                 .filter_map(|r| Task::plan(self, r, &prepared).transpose())
                 .collect::<Result<Vec<_>>>()?;
-            let mut failed = vec![];
-            let budget = Budget::default();
+            let failed = std::sync::Mutex::new(Vec::new());
             let reserve = self.reserve;
-            let deadline = self.deadline;
             self.db["run"]["downloadWorkers"] = json!(workers);
             eprintln!(
                 "[{}] {} regions pending, up to {workers} parallel downloads",
@@ -999,30 +1039,43 @@ impl Job<'_> {
             if let Some(first) = tasks.first() {
                 self.progress("acquiring", first.id())?;
             }
-            downloads::stream(
-                tasks,
-                workers,
-                |task, cancel| {
-                    task.fetch(&client, &budget, reserve, || {
-                        running()?;
-                        ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
-                        ensure!(
-                            deadline.is_none_or(|d| Instant::now() < d),
-                            "deadline reached, checkpoint retained"
-                        );
-                        Ok(())
-                    })
+            let group = Workers::new(self);
+            parallel::schedule(
+                group.args.region_workers,
+                || group.headroom(),
+                |submit| {
+                    downloads::stream(
+                        tasks,
+                        workers,
+                        |task, cancel| {
+                            task.fetch(&client, &group.budget, reserve, || {
+                                group.check()?;
+                                ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
+                                Ok(())
+                            })
+                        },
+                        |(r, result)| {
+                            group.check()?;
+                            let light = result.as_ref().is_ok_and(|ready| {
+                                parallel::light_region(
+                                    ready.source.size,
+                                    address_records(&prepared, id(&r)),
+                                )
+                            });
+                            submit((r, result), light)
+                        },
+                    )
                 },
                 |(r, result)| {
-                    self.check()?;
+                    group.check()?;
                     let k = id(&r);
-                    self.progress("acquiring", k)?;
-                    if let Err(e) =
-                        result.and_then(|input| self.region(&r, &prepared, input, &budget))
-                    {
-                        self.check()?;
-                        room(&self.work, self.reserve, 0)?;
+                    group.progress("acquiring", k)?;
+                    let outcome = result.and_then(|input| group.region(&r, &prepared, input));
+                    if let Err(e) = outcome {
+                        group.check()?;
+                        room(&group.args.work, reserve, 0)?;
                         eprintln!("{k} acquisition failed: {e:#}");
+                        let mut failed = failed.lock().unwrap();
                         failed.push(k.to_string());
                         ensure!(
                             failed.len() < 5,
@@ -1030,12 +1083,12 @@ impl Job<'_> {
                             failed.join(", ")
                         );
                     } else {
-                        self.db["session"]["done"][k] = json!(true);
-                        self.checkpoint()?;
+                        group.lock().db["session"]["done"][k] = json!(true);
                     }
-                    Ok(())
+                    group.finish(k)
                 },
             )?;
+            let failed = failed.into_inner().unwrap();
             ensure!(
                 failed.is_empty(),
                 "incomplete acquisition: {}",
@@ -1061,11 +1114,32 @@ impl Job<'_> {
         }
         let (stats_file, stats) = self.score(&inputs)?;
         let stats_key = digest(&stats);
-        let mut paths = vec![];
-        for region in self.regions.clone() {
-            self.check()?;
-            paths.push(self.build(&region, &stats_file, &stats_key)?);
+        let regions = self.regions.clone();
+        {
+            let group = Workers::new(self);
+            parallel::schedule(
+                group.args.region_workers,
+                || group.headroom(),
+                |submit| {
+                    for region in &regions {
+                        group.check()?;
+                        let light = parallel::light_shard(&group.lock().db["regions"][id(region)]);
+                        submit(region, light)?;
+                    }
+                    Ok(())
+                },
+                |region| {
+                    group.check()?;
+                    group.build(region, &stats_file, &stats_key)?;
+                    group.finish(id(region))
+                },
+            )?;
         }
+        // Cross-shard routing uses configured ordinals, never completion order.
+        let paths: Vec<_> = ids
+            .iter()
+            .map(|k| self.root.join("shards").join(k))
+            .collect();
         self.check()?;
         let root = self.root_manifest(&paths, &stats, &ids)?;
         self.check()?;
@@ -1149,7 +1223,7 @@ impl Job<'_> {
                 .iter()
                 .map(|k| (k.clone(), self.base(k)))
                 .collect::<Vec<_>>();
-            if let Err(e) = canada::refresh(&inputs, &root, &self.root, self.store.as_ref()) {
+            if let Err(e) = canada::refresh(&inputs, &root, &self.root, self.store.as_deref()) {
                 eprintln!("retaining previous Canada places: {e:#}");
             }
         }
@@ -1331,13 +1405,12 @@ pub fn run(args: &Options) -> Result<()> {
         work,
         root,
         db,
-        store,
+        store: store.map(std::sync::Arc::new),
         reserve,
         deadline: args.limit()?,
         last_status: None,
     };
-    job.db["run"] =
-        json!({"status":"running","startedAt":now(),"pid":std::process::id(),"engine":"rust"});
+    job.db["run"] = json!({"status":"running","startedAt":now(),"pid":std::process::id(),"engine":"rust","regionWorkers":args.region_workers,"activeRegions":{}});
     let result = job.execute();
     let paused = result.as_ref().err().is_some_and(|e| {
         job.expired()
@@ -1362,6 +1435,7 @@ pub fn run(args: &Options) -> Result<()> {
     } else {
         "failed"
     };
+    job.db["run"]["activeRegions"] = json!({});
     job.db["run"]["status"] = json!(phase);
     job.db["run"]["finishedAt"] = json!(now());
     job.progress(phase, "")?;
@@ -1394,6 +1468,87 @@ mod tests {
     }
 
     #[test]
+    fn parallel_shards_share_checkpoints_and_publish_in_config_order() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut args = Options::parse_from(["osm-indexer", "--region-workers", "2"]);
+        args.work = tmp.path().to_owned();
+        let mut finalize =
+            Options::parse_from(["osm-indexer", "--finalize-only", "--region-workers", "2"]);
+        finalize.work = args.work.clone();
+        let regions = vec![
+            json!({"id":"west","bbox":[45.,-74.,46.,-73.]}),
+            json!({"id":"east","bbox":[45.,-73.,46.,-72.]}),
+        ];
+        let mut job = Job {
+            args: &args,
+            config: json!({}),
+            regions: regions.clone(),
+            profiles: vec![],
+            root: args.work.join("public"),
+            work: args.work.join("native-v1"),
+            db: json!({"schema":1,"regions":{},"run":{}}),
+            store: Some(std::sync::Arc::new(Store::new(
+                std::sync::Arc::new(object_store::memory::InMemory::new()),
+                "test",
+            )?)),
+            reserve: 0,
+            deadline: None,
+            last_status: None,
+        };
+        fs::create_dir_all(&job.work)?;
+        let mut inputs = Vec::new();
+        for r in &regions {
+            let k = id(r);
+            fs::create_dir_all(job.data(k))?;
+            let path = job.pending(k);
+            let mut w = GzEncoder::new(File::create(&path)?, Compression::fast());
+            for i in 0..10 {
+                let doc = json!({"id":format!("{k}/{i}"),"name":k,"search_name":k,"category":"place","type":"city","geo_lat":45.5,"geo_lon":-73.5,"lat":45.5,"lon":-73.5,"prominence":10,"population":10000});
+                writeln!(w, "{doc}")?;
+            }
+            w.finish()?;
+            job.db["regions"][k] =
+                json!({"pending":true,"corpusKey":k,"docs":10,"bytes":path.metadata()?.len()});
+            inputs.push((k.to_string(), path));
+        }
+        let (stats, summary) = job.score(&inputs)?;
+        {
+            let group = Workers::new(&mut job);
+            parallel::schedule(
+                2,
+                || true,
+                |submit| {
+                    submit(&regions[1], true)?;
+                    submit(&regions[0], true)
+                },
+                |r| {
+                    group.build(r, &stats, &digest(&summary))?;
+                    group.finish(id(r))
+                },
+            )?;
+        }
+        let state = read(&job.work.join("state.json"))?;
+        assert_eq!(state["run"]["activeRegions"], json!({}));
+        for r in &regions {
+            let k = id(r);
+            let row = &state["regions"][k];
+            assert_eq!(row["pending"], false);
+            assert_eq!(row["cleaned"], true);
+            assert!(row["builtFingerprint"].is_string());
+            assert_eq!(row["uploadedFingerprint"], row["builtFingerprint"]);
+            assert!(job.base(k).is_file() && !job.pending(k).exists());
+            assert!(!job.root.join(format!("shards/{k}/docs/packs")).exists());
+        }
+        job.args = &finalize;
+        job.execute()?;
+        let root = read(&job.root.join("manifest.min.json"))?;
+        assert_eq!(root["total"], 20);
+        assert_eq!(root["shards"][0]["id"], "west");
+        assert_eq!(root["shards"][1]["id"], "east");
+        Ok(())
+    }
+
+    #[test]
     fn publish_prune_update_and_audit() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut args = Options::parse_from(["osm-indexer", "--finalize-only"]);
@@ -1409,10 +1564,10 @@ mod tests {
             root: args.work.join("public"),
             work: args.work.join("native-v1"),
             db: json!({"schema":1,"regions":{},"run":{}}),
-            store: Some(Store::new(
+            store: Some(std::sync::Arc::new(Store::new(
                 std::sync::Arc::new(object_store::memory::InMemory::new()),
                 "test",
-            )?),
+            )?)),
             reserve: 0,
             deadline: None,
             last_status: None,
@@ -1435,7 +1590,7 @@ mod tests {
             row["docs"] = json!(12);
             row["bytes"] = json!(path.metadata()?.len());
             let (stats, summary) = job.score(&[("quebec".into(), path)])?;
-            job.build(&region, &stats, &digest(&summary))?;
+            Workers::new(&mut job).build(&region, &stats, &digest(&summary))?;
             assert!(job.base("quebec").exists());
             assert!(!job.pending("quebec").exists());
             assert!(!shard.join("docs/packs").exists());
