@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   advanceUnchangedBuild,
+  planCorpusDelta,
   canCleanupPublishedBuild,
   buildContentFingerprint,
   buildShardFingerprint,
@@ -104,4 +105,13 @@ test("cleanup never promotes an unbuilt, unpublished or newer pending corpus", (
   assert.equal(canCleanupPublishedBuild({ ...entry, uploadedFingerprint: "old" }, "one"), false);
   advanceUnchangedBuild(entry, "two");
   assert.equal(canCleanupPublishedBuild(entry, "two"), true);
+});
+
+test("deletions alone rebuild the shard without encoding an empty posting list", () => {
+  const entry = { docs: 500, deletedPending: 2 };
+  const options = { maxDeltaRatio: 0.1, maxDeletedRatio: 0.1 };
+  const plan = diff => planCorpusDelta({ added: 0, deleted: 0, changed: 0, deltaPath: "delta", ...diff }, entry, options);
+  assert.deepEqual(plan({ deleted: 1 }), { update: false, reason: "deletion-only delta" });
+  assert.equal(plan({}).noop, true);
+  assert.deepEqual(plan({ changed: 1 }), { update: true, input: "delta", deletedPending: 2 });
 });

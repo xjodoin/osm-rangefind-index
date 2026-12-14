@@ -22,7 +22,10 @@ if (config.mode === "extract") {
   mkdirSync(dirname(config.source), { recursive: true });
   const temporary = `${config.source}.partial`;
   rmSync(temporary, { force: true });
+  if (config.roadCache) mkdirSync(dirname(config.roadCache), { recursive: true });
   const graph = extractor.extractRoadGraph(config.pbf, {
+    roadCache: config.roadCache,
+    collectGarbage: globalThis.gc ? () => globalThis.gc() : undefined,
     profile: config.profile,
     turnCosts: config.turnCosts,
     portalRegions: config.portalRegions || [],
@@ -45,7 +48,10 @@ if (config.mode === "extract") {
   // This isolated worker exits after one profile and never reuses the source
   // graph. Release consumed coordinate/topology columns while overlays are
   // materialized so country-scale builds stay below MemoryHigh.
-  const summary = buildRouteGraph(graph, temporary, { ...config.buildOptions, releaseSource: true, log });
+  const summary = buildRouteGraph(graph, temporary, {
+    ...config.buildOptions, releaseSource: true,
+    collectGarbage: globalThis.gc ? () => globalThis.gc() : undefined, log
+  });
   rmSync(join(temporary, "node-order.bin"), { force: true });
   mkdirSync(join(temporary, "_build"), { recursive: true });
   writeFileSync(join(temporary, "_build/identity.json"), `${JSON.stringify({

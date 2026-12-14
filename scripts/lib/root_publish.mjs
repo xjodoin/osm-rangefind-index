@@ -10,3 +10,9 @@ export function rootRoutingArtifactIsPublished(localManifest, remoteManifest, ma
   const remote = remoteManifest?.[manifestKey];
   return local != null && remote != null && isDeepStrictEqual(local, remote);
 }
+
+// Optional stages can be absent even if their previous packs remain on disk.
+export function referencedRootArtifacts(manifest) {
+  if (!manifest) throw new Error("Missing local root manifest");
+  return ROOT_ROUTING_ARTIFACTS.filter(({ manifestKey }) => manifest[manifestKey] != null);
+}

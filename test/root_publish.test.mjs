@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   ROOT_ROUTING_ARTIFACTS,
+  referencedRootArtifacts,
   rootRoutingArtifactIsPublished
 } from "../scripts/lib/root_publish.mjs";
 
@@ -33,4 +34,10 @@ test("missing local or remote routing blocks require an upload", () => {
     {},
     "suggest_routing"
   ), false);
+});
+
+test("skip stale routing directories absent from this root", () => {
+  assert.deepEqual(referencedRootArtifacts({ text_routing: {} }), [ROOT_ROUTING_ARTIFACTS[0]]);
+  assert.deepEqual(referencedRootArtifacts({ suggest_routing: null }), []);
+  assert.throws(() => referencedRootArtifacts(null), /Missing local root/);
 });

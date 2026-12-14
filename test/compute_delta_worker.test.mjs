@@ -15,12 +15,14 @@ test("computes corpus deltas in an isolated worker", async () => {
   const fresh = join(directory, "fresh.jsonl");
   const delta = join(directory, "delta.jsonl");
   writeFileSync(snapshot, gzipSync([
-    '{"id":"same","name":"Same"}',
+    JSON.stringify({ id: 'same"one', name: "Same" }),
+    JSON.stringify({ nested: { id: "ignored" }, id: 'same"two' }),
     '{"id":"changed","name":"Before"}',
     '{"id":"deleted","name":"Gone"}'
   ].join("\n") + "\n"));
   writeFileSync(fresh, [
-    '{"id":"same","name":"Same"}',
+    JSON.stringify({ id: 'same"one', name: "Same" }),
+    JSON.stringify({ nested: { id: "ignored" }, id: 'same"two' }),
     '{"id":"changed","name":"After"}',
     '{"id":"added","name":"New"}'
   ].join("\n") + "\n");
@@ -41,7 +43,7 @@ test("computes corpus deltas in an isolated worker", async () => {
         else rejectDone(new Error(`delta worker exited ${code}`));
       });
     });
-    assert.deepEqual(value, { deltaPath: delta, added: 1, changed: 1, deleted: 1, fresh: 3 });
+    assert.deepEqual(value, { deltaPath: delta, added: 1, changed: 1, deleted: 1, fresh: 4 });
     assert.equal(await import("node:fs/promises").then(fs => fs.readFile(delta, "utf-8")), [
       '{"id":"changed","name":"After"}',
       '{"id":"added","name":"New"}'
@@ -97,11 +99,13 @@ test("streams a compressed pending corpus without materializing plain JSONL", as
   const fresh = join(directory, "fresh.pending.gz");
   const delta = join(directory, "delta.jsonl");
   writeFileSync(snapshot, gzipSync([
-    '{"id":"same","name":"Same"}',
+    JSON.stringify({ id: 'same"one', name: "Same" }),
+    JSON.stringify({ nested: { id: "ignored" }, id: 'same"two' }),
     '{"id":"changed","name":"Before"}'
   ].join("\n") + "\n"));
   writeFileSync(fresh, gzipSync([
-    '{"id":"same","name":"Same"}',
+    JSON.stringify({ id: 'same"one', name: "Same" }),
+    JSON.stringify({ nested: { id: "ignored" }, id: 'same"two' }),
     '{"id":"changed","name":"After"}',
     '{"id":"added","name":"New"}'
   ].join("\n") + "\n"));
@@ -122,7 +126,7 @@ test("streams a compressed pending corpus without materializing plain JSONL", as
         else rejectDone(new Error(`delta worker exited ${code}`));
       });
     });
-    assert.deepEqual(value, { deltaPath: delta, added: 1, changed: 1, deleted: 0, fresh: 3 });
+    assert.deepEqual(value, { deltaPath: delta, added: 1, changed: 1, deleted: 0, fresh: 4 });
     assert.equal(await import("node:fs/promises").then(fs => fs.readFile(delta, "utf-8")), [
       '{"id":"changed","name":"After"}',
       '{"id":"added","name":"New"}'

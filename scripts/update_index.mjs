@@ -80,7 +80,7 @@ import {
   rootDiscoveryEndpoints
 } from "./lib/discovery.mjs";
 import {
-  ROOT_ROUTING_ARTIFACTS,
+  referencedRootArtifacts,
   rootRoutingArtifactIsPublished
 } from "./lib/root_publish.mjs";
 import { createTaskQueue } from "./lib/serial_task_queue.mjs";
@@ -99,6 +99,7 @@ import {
 } from "./lib/acquisition_resume.mjs";
 import {
   advanceUnchangedBuild,
+  planCorpusDelta,
   canCleanupPublishedBuild,
   buildContentFingerprint,
   buildShardFingerprint,
@@ -947,7 +948,8 @@ function runRoadWorker(config, budgetMs = Infinity) {
   return new Promise((resolveDone, rejectDone) => {
     const child = spawn(
       process.execPath,
-      [`--max-old-space-size=${heapMb}`, ROAD_INDEX_WORKER, configPath],
+      [`--max-old-space-size=${heapMb}`, ...(process.env.RANGEFIND_NATIVE_INDEXER ? ["--expose-gc"] : []),
+        ROAD_INDEX_WORKER, configPath],
       { stdio: "inherit" }
     );
     const timer = budgetMs < Infinity
@@ -998,6 +1000,20 @@ async function uploadRoadIndex(region, profile, store) {
 async function ensureRoadIndexes(region, state, options, store, args, remaining) {
   const config = options.roadIndexes;
   if (!config.enabled || !roadIndexesEnabledForRegion(region)) return;
+  const scratch = join(regionWorkRoot(region), "roads", "_native");
+  const useCache = Boolean(process.env.RANGEFIND_NATIVE_INDEXER);
+  // Region jobs are exclusive. Discard scratch left by a hard kill, while
+  // keeping any completed graph and upload identity for a resumption.
+  rmSync(scratch, { recursive: true, force: true });
+  try {
+    await buildProfiles(region, state, options, store, args, remaining, useCache ? join(scratch, "roads") : null);
+  } finally {
+    if (useCache) rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+async function buildProfiles(region, state, options, store, args, remaining, roadCache) {
+  const config = options.roadIndexes;
   const entry = state.regions[region.id] || (state.regions[region.id] = {});
   entry.roadIndexes ||= {};
   for (const profile of config.profiles) {
@@ -1045,6 +1061,7 @@ async function ensureRoadIndexes(region, state, options, store, args, remaining)
       log(`${region.id}/${profile}: extracting OSM road graph.`);
       await runRoadWorker({
         mode: "extract",
+        roadCache,
         region: region.id,
         profile,
         pbf: region.pbf,
@@ -1412,13 +1429,8 @@ async function planShardBuild(region, options, state) {
   if (generations + 1 > options.maxGenerations) return full(`generation cap (${generations})`);
 
   const diff = await computeDelta(region);
-  const docs = Math.max(1, entry.docs || diff.fresh);
-  const deletedPending = (entry.deletedPending || 0) + diff.deleted;
   log(`${region.id}: delta vs snapshot — +${diff.added.toLocaleString()} added, ~${diff.changed.toLocaleString()} changed, -${diff.deleted.toLocaleString()} deleted`);
-  if (diff.added + diff.changed === 0 && diff.deleted === 0) return { update: false, reason: "", noop: true };
-  if ((diff.added + diff.changed) / docs > options.maxDeltaRatio) return full("delta too large");
-  if (deletedPending / docs > options.maxDeletedRatio) return full(`deletions pending ${deletedPending}`);
-  return { update: true, input: diff.deltaPath, deletedPending };
+  return planCorpusDelta(diff, entry, options);
 }
 
 async function buildShard(region, options, budgetMs, plan, state) {
@@ -1486,7 +1498,7 @@ async function uploadRoot(store) {
   } catch (error) {
     log(`Root manifest comparison unavailable (${error.message}) — routing artifacts will be uploaded.`);
   }
-  for (const { prefix, manifestKey } of ROOT_ROUTING_ARTIFACTS) {
+  for (const { prefix, manifestKey } of referencedRootArtifacts(localManifest)) {
     const dir = join(OUT, prefix);
     if (!existsSync(dir)) continue;
     const files = listLocalFiles(dir);

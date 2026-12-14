@@ -494,3 +494,9 @@ Build a local preview after regional cleanup with
 Rows contain the ID, display name, shard, latitude, longitude, type,
 population and city. The Rangefind OSM place lookup uses the last two fields
 to rank localities and resolve qualified hospital names.
+
+### Native weekly builds
+
+Use a Rangefind checkout with the native indexer sources and run `npm run build:indexer` there on the target platform. Install the matching Rangefind package and copy `rust/indexer/rangefind_indexer.node` to `work/native/rangefind_indexer.node`. The launcher detects this pair, checks the addon before starting and otherwise defaults to the portable implementation. Direct worker invocations can set `RANGEFIND_NATIVE_INDEXER` to an absolute addon path. Move the addon outside that directory between runs to disable automatic selection.
+
+The Rust extractor creates a compressed, private scratch file in each region's `roads/_native` directory. All profiles share it. A normal exit or worker error removes it, and a retry clears any interrupted scratch on entry. Preserve published fingerprints, the compressed snapshots and address partitions when recovering a run.

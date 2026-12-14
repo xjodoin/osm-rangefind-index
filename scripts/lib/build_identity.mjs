@@ -43,3 +43,18 @@ export function canCleanupPublishedBuild(entry, currentFingerprint) {
     && entry.builtFingerprint === entry.uploadedFingerprint
     && entry.builtFingerprint === currentFingerprint;
 }
+
+export function planCorpusDelta(diff, entry, options) {
+  const full = reason => ({ update: false, reason });
+  const docs = Math.max(1, entry.docs || diff.fresh);
+  const deletedPending = (entry.deletedPending || 0) + diff.deleted;
+  if (diff.added + diff.changed === 0) {
+    // A deletion-only delta has no postings to encode. A full rebuild also
+    // removes the obsolete rows instead of leaving them searchable.
+    if (diff.deleted) return full("deletion-only delta");
+    return { update: false, reason: "", noop: true };
+  }
+  if ((diff.added + diff.changed) / docs > options.maxDeltaRatio) return full("delta too large");
+  if (deletedPending / docs > options.maxDeletedRatio) return full(`deletions pending ${deletedPending}`);
+  return { update: true, input: diff.deltaPath, deletedPending };
+}

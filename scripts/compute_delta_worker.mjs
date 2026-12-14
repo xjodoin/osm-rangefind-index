@@ -6,6 +6,7 @@
 // The index is a typed-array hash table (corpus_delta_index.mjs), not a Map:
 // V8 Maps cap at 2^24 entries and the largest shards hold 24-67M documents.
 
+import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, renameSync, rmSync } from "node:fs";
 import { once } from "node:events";
@@ -16,8 +17,11 @@ import { CorpusDeltaIndex, hashId } from "./corpus_delta_index.mjs";
 const [snapshotPath, freshPath, deltaPath] = process.argv.slice(2);
 
 function lineDocId(line) {
-  const match = line.match(/"id":"([^"]*)"/u);
-  return match ? match[1] : "";
+  const match = line.match(/^\{"id":"([^"\\]+)"/u);
+  if (match) return match[1];
+  const { id } = JSON.parse(line);
+  if (typeof id !== "string" || !id.length) throw new Error("Missing document id");
+  return id;
 }
 
 function lineHash(line) {
@@ -29,10 +33,7 @@ async function linesOf(stream) {
   return createInterface({ input: stream, crlfDelay: Infinity });
 }
 
-try {
-  if (!snapshotPath || !freshPath || !deltaPath) {
-    throw new Error("usage: compute_delta_worker.mjs <snapshot.jsonl.gz> <fresh.jsonl[.gz]> <delta.jsonl>");
-  }
+async function portableDelta(tempPath) {
   const old = new CorpusDeltaIndex();
   for await (const line of await linesOf(createReadStream(snapshotPath).pipe(createGunzip()))) {
     if (!line) continue;
@@ -41,7 +42,6 @@ try {
     old.set(idHi, idLo, hashHi, hashLo);
   }
 
-  const tempPath = `${deltaPath}.tmp`;
   const writer = createWriteStream(tempPath);
   let added = 0;
   let changed = 0;
@@ -61,8 +61,20 @@ try {
   }
   writer.end();
   await once(writer, "finish");
+  return { added, changed, deleted: old.remaining, fresh };
+}
+
+try {
+  if (!snapshotPath || !freshPath || !deltaPath) {
+    throw new Error("usage: compute_delta_worker.mjs <snapshot.jsonl.gz> <fresh.jsonl[.gz]> <delta.jsonl>");
+  }
+  const tempPath = `${deltaPath}.tmp`;
+  const native = process.env.RANGEFIND_NATIVE_INDEXER;
+  const stats = native
+    ? createRequire(import.meta.url)(native).corpusDelta(snapshotPath, freshPath, tempPath)
+    : await portableDelta(tempPath);
   renameSync(tempPath, deltaPath);
-  const value = { deltaPath, added, changed, deleted: old.remaining, fresh };
+  const value = { deltaPath, ...stats };
   process.send?.({ type: "result", value }, () => process.disconnect());
 } catch (error) {
   if (deltaPath) rmSync(`${deltaPath}.tmp`, { force: true });
