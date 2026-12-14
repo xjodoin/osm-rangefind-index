@@ -22,6 +22,9 @@ def verify(folder, manifest):
         raise ValueError("Missing route")
     if sum(routing["areas"].values()) != manifest["counts"]["records"]:
         raise ValueError("Invalid count")
+    from collections import Counter
+
+    qualities = Counter()
     for key, count in routing["areas"].items():
         rows = read(key)
         if (
@@ -32,10 +35,26 @@ def verify(folder, manifest):
                 or r[3] not in routing["vocabulary"]
                 or r[2] not in manifest["kinds"]
                 or (r[7] is None) != (r[8] is None)
+                or (
+                    r[7] is not None
+                    and (
+                        r[10] not in range(10)
+                        or not (
+                            17 <= r[7] <= 73 and (-180 <= r[8] <= -64 or 170 <= r[8] <= 180)
+                        )
+                    )
+                )
                 for r in rows
             )
         ):
             raise ValueError("Invalid US records " + key)
+        qualities.update("missing" if r[7] is None else str(r[10]) for r in rows)
+    if "quality" in manifest and (
+        qualities != manifest["quality"]
+        or qualities["missing"] != manifest["counts"]["address_only"]
+        or sum(qualities.values()) - qualities["missing"] != manifest["counts"]["mapped"]
+    ):
+        raise ValueError("Invalid location quality counts")
     return [*routing["areas"], manifest["routing"]]
 
 
@@ -53,6 +72,12 @@ def publish(folder, client, bucket, prefix):
         old = json.loads(obj["Body"].read())
         if old == meta:
             return
+        if "quality" in old and (
+            "quality" not in meta
+            or meta["counts"]["mapped"] / meta["counts"]["records"]
+            < old["counts"]["mapped"] / old["counts"]["records"] - 0.01
+        ):
+            raise ValueError("Location coverage regression")
         if old["built"] >= meta["built"] or any(
             meta["sources"].get(k, 0) < v * 0.85 for k, v in old["sources"].items()
         ):

@@ -3,7 +3,7 @@
 The weekly job runs on Thursday at 03:15 America/Montreal, separately from
 the Canadian job. It uses the index host's Python 3.12 health environment,
 DuckDB, gzip, unzip, awk and a staging directory under work/health. Allow
-at least 25 GiB free. Upstream OSM, GeoNames and OpenAddresses snapshots
+at least 45 GiB free. Upstream OSM, GeoNames and OpenAddresses snapshots
 come from the host's main regional updater. CMS releases are discovered
 on each run. See [attribution and sources](NOTICE.md).
 
@@ -64,3 +64,41 @@ urban ZIPs yielded 300/300 NPIs, 292/300 precise office records and
 50/50 English/French pairs with a shared top-ten result. This measures
 retrievability of indexed names, not population recall, clinical accuracy
 or rural coverage.
+
+## US address enrichment
+
+After the weekly provider build, normalize public practice addresses and
+reuse points for a single matching house, street, city, state and ZIP.
+The point passes use regional OpenAddresses and OSM, the latest DOT NAD
+text archive (cached by blob ID), and Overture's newest public-domain US
+addresses. State and municipal data enter through those feeds. The NAD
+archive requires unzip with Deflate64 support. Retain the cache files
+under work/health between runs. Overture and provider staging are temporary.
+
+Census receives batches of up to 9,500 unique public practice addresses
+and per-batch row numbers. Names, phone numbers, NPIs and user searches
+are excluded. Responses including unsuccessful matches expire after 90
+days. Ties, street changes in non-exact responses, mismatched numbers and
+conflicting points remain unresolved. Some institutions use special ZIPs.
+Use a unique same-city address or constrained nearby address variant for
+these, and label relaxed matches as approximate. ZIP centroids only route
+queries and bound candidate distances.
+
+Field 10 (zero-based) carries the method. Codes 0 through 6 are OSM,
+OpenAddresses by ZIP, OpenAddresses by city, shared site, normalized
+OpenAddresses, DOT NAD and Overture respectively. Code 7 is a Census
+street estimate. Codes 8 and 9 are approximate OpenAddresses and shared
+locality matches. A null coordinate pair means address only. See the
+manifest's quality histogram for actual counts. A decrease in overall
+coordinate coverage of more than one percentage point blocks promotion.
+
+### Enriched build, 2026-12-14
+
+Of 5,676,742 listings, 4,542,918 have point matches, 470,031 use Census
+street estimates, 178,593 use approximate site matches and 485,200 have
+no coordinates. This is 91.45% with any coordinates and 80.03% with
+point matches. The original 3,104,763 coordinates were preserved.
+In the initial backfill 88,285 sites had both a Census estimate and a
+point match. Median separation was 66 m, p95 312 m and p99 791 m.
+These are distances between sources on their overlap. They do not
+measure accuracy for the remaining estimate-only listings.

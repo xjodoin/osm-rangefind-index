@@ -77,6 +77,70 @@ class USDirectoryTests(unittest.TestCase):
         self.assertIsNone(build.orgcode("Collaboration"))
         self.assertEqual(build.phone("+1 212-555-0101"), "2125550101")
 
+    def test_address_normalization(self):
+        from geo import key
+
+        self.assertEqual(
+            key("45-12 North Main Street Suite 8, Boston, MA 02114"),
+            ("45-12 N MAIN ST", "BOSTON", "MA", "02114"),
+        )
+        self.assertIsNone(key("PO BOX 29, Boston, MA 02114"))
+        self.assertIsNone(key("91, Boston, MA 02114"))
+
+    def test_census_ranges(self):
+        from overlay import estimate
+
+        site = ("3 MAIN ST", "BOSTON", "MA", "02114")
+        places = {"02114": ("MA", 42.36, -71.06)}
+        result = ["Match", "Exact", "3 MAIN ST, BOSTON, MA, 02114", "-71.064,42.361"]
+        self.assertEqual(estimate(site, result, places), (42.361, -71.064, 7))
+        for bad in [
+            ["Tie"],
+            ["No_Match"],
+            [*result[:3], "-100,43"],
+            ["Match", "Non_Exact", "3 MAINE ST, BOSTON, MA, 02114", result[3]],
+            ["Match", "Exact", "4 MAIN ST, BOSTON, MA, 02114", result[3]],
+        ]:
+            self.assertIsNone(estimate(site, bad, places))
+
+    def test_conflicting_points_and_estimates(self):
+        import json, sqlite3
+        from unittest.mock import patch
+        import overlay
+
+        site = ("3 MAIN ST", "BOSTON", "MA", "02114")
+        for name in (
+            "shared",
+            "points-5",
+            "points-4",
+            "points-0",
+            "points-6",
+            "locality",
+            "campus",
+        ):
+            Path(name + ".csv").touch()
+        with open("points-4.csv", "w") as f:
+            csv.writer(f).writerow((*site, 42.36, -71.06, 4))
+        with sqlite3.connect("test.sqlite") as db:
+            db.execute("create table matches(site,result,ts)")
+            db.execute(
+                "insert into matches values(?,?,unixepoch())",
+                (
+                    json.dumps(site),
+                    json.dumps(
+                        ["Match", "Exact", "3 MAIN ST, BOSTON, MA, 02114", "-71.061,42.361"]
+                    ),
+                ),
+            )
+        with patch.object(overlay, "postcode_index", return_value={}), patch.object(
+            overlay.sqlite3, "connect", return_value=db
+        ):
+            self.assertEqual(overlay.resolve()[site], (42.36, -71.06, 4))
+            with open("points-5.csv", "w") as f:
+                csv.writer(f).writerow((*site, 42.39, -71.06, 5))
+            self.assertNotIn(site, overlay.resolve())
+        db.close()
+
     def test_reject_bad_publication(self):
         row = [
             "cms",
