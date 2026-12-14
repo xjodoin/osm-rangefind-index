@@ -88,6 +88,7 @@ pub struct Docs {
     rows: Packs,
     ids: GzEncoder<BufWriter<File>>,
     pointers: BufWriter<File>,
+    maxima: [usize; 4],
 }
 impl Docs {
     pub fn new(dir: &Path) -> Result<Self> {
@@ -101,12 +102,16 @@ impl Docs {
             rows,
             ids,
             pointers,
+            maxima: [0; 4],
         })
     }
     pub fn add(&mut self, doc: &Value, index: u32) -> Result<()> {
         serde_json::to_writer(&mut self.ids, &(&doc["id"], index))?;
         self.ids.write_all(b"\n")?;
-        let p = self.rows.append(&serde_json::to_vec(doc)?)?;
+        let p = self.rows.append_doc(&serde_json::to_vec(doc)?)?;
+        for (max, value) in self.maxima.iter_mut().zip([p.pack, p.start, p.len, p.raw]) {
+            *max = (*max).max(value);
+        }
         let mut raw = [0; 46];
         raw[..2].copy_from_slice(&u16::try_from(p.pack)?.to_le_bytes());
         for (i, v) in [p.start, p.len, p.raw].into_iter().enumerate() {
@@ -122,7 +127,13 @@ impl Docs {
         self.pointers.flush()?;
         drop(self.pointers);
         let mut header = b"RFPD".to_vec();
-        header.seq(&[1, total as usize, 2, 4, 4, 4, 32, 46]);
+        // Keep the scratch format fixed and compact it during the existing
+        // copy into the content-addressed table. Widths apply to the whole shard.
+        let widths = self.maxima.map(|n| width(n) as usize);
+        let stride = widths.iter().sum::<usize>() + 32;
+        header.seq(&[1, total as usize]);
+        header.seq(&widths);
+        header.seq(&[32, stride]);
         let parent = dir.join("docs/pointers");
         fs::create_dir_all(&parent)?;
         let tmp = parent.join(".writing");
@@ -132,14 +143,23 @@ impl Docs {
         let mut input = File::open(&path)?;
         let mut sha = Sha256::new();
         sha.update(&header);
-        let mut buf = vec![0; 1024 * 1024];
-        loop {
-            let n = std::io::Read::read(&mut input, &mut buf)?;
-            if n == 0 {
-                break;
+        let mut buf = vec![0u8; 46 * 16384];
+        let mut compact = Vec::with_capacity(16384 * stride);
+        let mut remaining = total as usize;
+        while remaining > 0 {
+            let count = remaining.min(buf.len() / 46);
+            let rows = &mut buf[..count * 46];
+            std::io::Read::read_exact(&mut input, rows)?;
+            compact.clear();
+            for row in rows.chunks_exact(46) {
+                for (offset, w) in [0, 2, 6, 10].into_iter().zip(widths) {
+                    compact.extend_from_slice(&row[offset..offset + w]);
+                }
+                compact.extend_from_slice(&row[14..]);
             }
-            file.write_all(&buf[..n])?;
-            sha.update(&buf[..n]);
+            file.write_all(&compact)?;
+            sha.update(&compact);
+            remaining -= count;
         }
         drop(input);
         fs::remove_file(path)?;
@@ -149,7 +169,7 @@ impl Docs {
         let name = format!("docs/pointers/0000.{}.bin.gz", &digest[..24]);
         fs::rename(tmp, dir.join(&name))?;
         Ok(
-            json!({"storage":"range-pack-v1","compression":"gzip-member","packs":table.len(),"pointers":{"format":"rfdocptr-v1","version":1,"count":total,"checksum_bytes":32,"recordBytes":46,"widths":{"pack":2,"offset":4,"length":4,"logicalLength":4},"dataOffset":header.len(),"file":name,"order":"doc-id","content_hash":digest,"immutable":true,"bytes":header.len()+total as usize*46,"pack_table":table}}),
+            json!({"storage":"range-pack-v1","compression":"gzip-member","packs":table.len(),"pointers":{"format":"rfdocptr-v1","version":1,"count":total,"checksum_bytes":32,"recordBytes":stride,"widths":{"pack":widths[0],"offset":widths[1],"length":widths[2],"logicalLength":widths[3]},"dataOffset":header.len(),"file":name,"order":"doc-id","content_hash":digest,"immutable":true,"bytes":header.len()+total as usize*stride,"pack_table":table}}),
         )
     }
 }
@@ -292,15 +312,29 @@ impl Columns {
             let mut b = b"RFVB".to_vec();
             b.var(2);
             b.text(key);
-            let w = width(f.data.len());
+            // Each row starts with its code count. Exactly one byte per row
+            // means every count is zero. A dense zero mask avoids writing
+            // thousands of increasing offsets. Keep populated rows sparse
+            // because facet aggregation consumes their explicit code lists.
+            let empty = f.data.len() == count;
+            let w = if empty { 1 } else { width(f.data.len()) };
             b.extend([1, 1, w]);
-            b.seq(&[f.words(), 1, self.start, count]);
+            b.seq(&[
+                if empty { 1 } else { f.words() },
+                usize::from(!empty),
+                self.start,
+                count,
+            ]);
             b.extend(0f64.to_le_bytes());
-            f.offsets.push(f.data.len() as u32);
-            for n in f.offsets.drain(..) {
-                b.extend(&n.to_le_bytes()[..w as usize]);
+            if !empty {
+                f.offsets.push(f.data.len() as u32);
+                for n in &f.offsets {
+                    b.extend(&n.to_le_bytes()[..w as usize]);
+                }
             }
-            b.append(&mut f.data);
+            f.offsets.clear();
+            b.extend_from_slice(&f.data);
+            f.data.clear();
             let ptr = self.packs.append(&b)?;
             self.chunks[i].push(Chunk {
                 ptr,

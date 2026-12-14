@@ -45,6 +45,10 @@ try {
     const lon = -73.5;
     return { id: "node/" + (i + 1), ...row, search_name: row.name, lat, lon, geo_lat: lat, geo_lon: lon };
   });
+  // An empty facet chunk between populated chunks must never match a
+  // filter. Include codes beyond the first 32 bits and a multivalued row.
+  for (let i = 0; i < 40; i++) docs[i].details = { brand: "Brand " + i };
+  docs[4096].details = { brand: ["Brand 39", "Brand 0"] };
   writeFileSync(input, gzipSync(docs.map(row => JSON.stringify(row)).join("\n")));
   execFileSync("cargo", ["run", "--release", "--example", "build", "--", input, source, join(work, "stats"), "32", "true"],
     { cwd: new URL("../", import.meta.url), stdio: "inherit" });
@@ -55,6 +59,8 @@ try {
   assert.equal(manifest.features.geoCategoryCells, true);
   assert.equal(manifest.features.geoCapsules, true);
   const client = await createNodeSearch({ source });
+  const branded = await client.search({ q: "demo", filters: { facets: { brand: ["Brand 39"] } }, size: 10 });
+  assert.deepEqual(branded.results.map(row => row.index).sort((a, b) => a - b), [39, 4096]);
   const text = await client.search({ q: "cafe rose" });
   assert.equal(text.results[0].id, "node/2");
   assert.equal(text.results[0].postcode, "H3S 4C4");

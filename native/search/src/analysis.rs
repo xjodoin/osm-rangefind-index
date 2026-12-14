@@ -25,6 +25,13 @@ pub struct Terms {
 }
 impl Terms {
     pub fn new(doc: &Value) -> Self {
+        // Civic rows use the address authority index alone.
+        if PATHS.iter().all(|&path| doc[path].is_null()) {
+            return Self {
+                runs: Default::default(),
+                lengths: [0; 4],
+            };
+        }
         let a = default_analyzer();
         let mut sample = String::new();
         for k in PATHS {

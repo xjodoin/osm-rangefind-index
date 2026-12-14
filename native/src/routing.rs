@@ -84,19 +84,6 @@ fn merge(
     }
     Ok(count)
 }
-fn front(b: &mut Vec<u8>, last: &str, key: &str) {
-    let mut bytes = 0;
-    let mut units = 0;
-    for (l, r) in last.chars().zip(key.chars()) {
-        if l != r {
-            break;
-        }
-        bytes += l.len_utf8();
-        units += l.len_utf16();
-    }
-    b.var(units);
-    b.text(&key[bytes..]);
-}
 #[derive(Default)]
 struct Batch {
     first: String,
@@ -109,7 +96,7 @@ impl Batch {
         if self.count == 0 {
             self.first = key.to_string();
         }
-        front(&mut self.bytes, &self.last, key);
+        rf_search::binary::front(&mut self.bytes, &self.last, key);
         self.last.clear();
         self.last.push_str(key);
         self.count += 1;

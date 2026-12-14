@@ -1,7 +1,7 @@
 //! Sorted reducers. A term gets one posting list per shard. Small lists live
 //! in the directory member. Large lists spill independently verifiable blocks.
 use crate::{
-    binary::{object, Directory, Encode, Packs},
+    binary::{front, object, Directory, Encode, Packs},
     filters::Filters,
     runs::Runs,
     scoring::Scoring,
@@ -190,12 +190,13 @@ impl Buckets {
             self.lexicon_shards += 1;
         }
         let mut offset = 0;
+        let mut previous = "";
         for r in &self.records {
             if self.authority {
-                bytes.var(0);
-            }
-            bytes.text(&r.key);
-            if !self.authority {
+                front(&mut bytes, previous, &r.key);
+                previous = &r.key;
+            } else {
+                bytes.text(&r.key);
                 bytes.seq(&[r.count, r.count, offset, r.data.len()]);
                 offset += r.data.len();
             }

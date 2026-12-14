@@ -79,9 +79,11 @@ fn merged_gzip_members_and_scoring_stats() -> Result<()> {
     let ptr = &m["docs"]["pointers"];
     let bytes = fs::read(out.join(ptr["file"].as_str().unwrap()))?;
     assert_eq!(&bytes[..4], b"RFPD");
+    assert!(ptr["recordBytes"].as_u64().unwrap() < 46);
     assert_eq!(
         bytes.len(),
-        ptr["dataOffset"].as_u64().unwrap() as usize + 46 * 2
+        ptr["dataOffset"].as_u64().unwrap() as usize
+            + ptr["recordBytes"].as_u64().unwrap() as usize * 2
     );
     assert_eq!(hex::encode(Sha256::digest(&bytes)), ptr["content_hash"]);
     assert!(rf_search::build(&path, &out, &config).is_err());

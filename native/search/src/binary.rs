@@ -34,9 +34,31 @@ impl Encode for Vec<u8> {
         self.extend(s.as_bytes());
     }
 }
+/// Rangefind front coding counts UTF-16 units but stores the suffix as
+/// UTF-8, so split only between complete Unicode scalars.
+pub fn front(b: &mut Vec<u8>, last: &str, key: &str) {
+    let mut bytes = 0;
+    let mut units = 0;
+    for (l, r) in last.chars().zip(key.chars()) {
+        if l != r {
+            break;
+        }
+        bytes += l.len_utf8();
+        units += l.len_utf16();
+    }
+    b.var(units);
+    b.text(&key[bytes..]);
+}
 pub fn compressed(buf: &[u8]) -> Vec<u8> {
-    thread_local! {static ZIP:std::cell::RefCell<Compressor>=std::cell::RefCell::new(Compressor::new(CompressionLvl::new(6).unwrap()));}
-    ZIP.with(|enc| {
+    compress_member(buf, false)
+}
+fn compress_member(buf: &[u8], small_doc: bool) -> Vec<u8> {
+    thread_local! {
+        static ZIP: std::cell::RefCell<Compressor> = std::cell::RefCell::new(Compressor::new(CompressionLvl::new(6).unwrap()));
+        static FAST: std::cell::RefCell<Compressor> = std::cell::RefCell::new(Compressor::new(CompressionLvl::new(1).unwrap()));
+    }
+    let compressor = if small_doc { &FAST } else { &ZIP };
+    compressor.with(|enc| {
         let mut enc = enc.borrow_mut();
         let mut out = vec![0; enc.gzip_compress_bound(buf.len())];
         let n = enc.gzip_compress(buf, &mut out).expect("compress bound");
@@ -105,7 +127,14 @@ impl Packs {
         Ok(())
     }
     pub fn append(&mut self, b: &[u8]) -> Result<Ptr> {
-        let data = compressed(b);
+        self.append_member(b, false)
+    }
+    pub fn append_doc(&mut self, b: &[u8]) -> Result<Ptr> {
+        // Small JSON documents have little history for a deeper match search.
+        self.append_member(b, b.len() <= 1024)
+    }
+    fn append_member(&mut self, b: &[u8], small_doc: bool) -> Result<Ptr> {
+        let data = compress_member(b, small_doc);
         if self.used + data.len() > self.limit {
             self.flush()?;
         }
@@ -209,5 +238,18 @@ impl Directory {
         Ok(
             json!({"format":"rfdir-v2","version":2,"root":format!("{dir}/{name}"),"root_hash":digest,"root_bytes":size,"pages":format!("{dir}/directory-pages/"),"pack_table":self.packs.finish()?,"immutable":true,"entries":self.entries,"page_files":self.page_count}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn front_coding_never_splits_a_surrogate_pair() {
+        let mut out = Vec::new();
+        front(&mut out, "a𐐀𐐁", "a𐐀𐐂");
+        assert_eq!(&out[..2], &[3, 4]);
+        assert_eq!(&out[2..], "𐐂".as_bytes());
     }
 }

@@ -106,10 +106,27 @@ impl Capsules {
         let mut current = None;
         let mut pack = usize::MAX;
         let mut member = vec![];
-        let mut record = [0u8; 46];
+        let [pack_width, offset_width, length_width, raw_width] =
+            ["pack", "offset", "length", "logicalLength"]
+                .map(|key| pointers["widths"][key].as_u64().unwrap_or(0) as usize);
+        let widths = [pack_width, offset_width, length_width, raw_width];
+        ensure!(
+            widths.iter().all(|w| matches!(w, 1 | 2 | 4)),
+            "invalid pointer width"
+        );
+        let stride = widths.iter().sum::<usize>() + 32;
+        ensure!(pointers["recordBytes"] == stride, "invalid pointer stride");
+        let mut record = vec![0u8; stride];
+        let read = |field: &[u8]| {
+            let mut buf = [0u8; 4];
+            buf[..field.len()].copy_from_slice(field);
+            u32::from_le_bytes(buf)
+        };
+        let start = pack_width + offset_width;
+        let end = start + length_width;
         for pos in positions {
             table.read_exact(&mut record)?;
-            let ordinal = u16::from_le_bytes(record[..2].try_into()?) as usize;
+            let ordinal = read(&record[..pack_width]) as usize;
             if pack != ordinal {
                 pack = ordinal;
                 let name = pointers["pack_table"][pack]
@@ -120,13 +137,14 @@ impl Capsules {
                     File::open(dir.join("docs/packs").join(name))?,
                 ));
             }
-            let n = u32::from_le_bytes(record[6..10].try_into()?) as usize;
+            let n = read(&record[start..end]) as usize;
             member.resize(n, 0);
             current.as_mut().unwrap().read_exact(&mut member)?;
             if pos != u32::MAX {
                 let out = &mut buckets[pos as usize / size];
                 out.write_all(&pos.to_le_bytes())?;
-                out.write_all(&record[6..14])?;
+                out.write_all(&(n as u32).to_le_bytes())?;
+                out.write_all(&read(&record[end..end + raw_width]).to_le_bytes())?;
                 out.write_all(&member)?;
             }
         }

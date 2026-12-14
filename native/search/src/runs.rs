@@ -92,11 +92,14 @@ fn merge(paths: Vec<PathBuf>, mut emit: impl FnMut(Row) -> Result<()>) -> Result
         }
         readers.push(Some(r));
     }
-    while let Some(Reverse((row, i))) = heap.pop() {
-        emit(row)?;
-        if let Some(row) = readers[i].as_mut().unwrap().read()? {
-            heap.push(Reverse((row, i)));
+    while let Some(mut head) = heap.peek_mut() {
+        let Reverse((row, i)) = &mut *head;
+        let i = *i;
+        if let Some(next) = readers[i].as_mut().unwrap().read()? {
+            emit(std::mem::replace(row, next))?;
         } else {
+            let Reverse((last, _)) = std::collections::binary_heap::PeekMut::pop(head);
+            emit(last)?;
             let r = readers[i].take().unwrap();
             drop(r.input);
             fs::remove_file(r.path)?;
@@ -147,6 +150,16 @@ impl Runs {
         Ok(())
     }
     pub fn drain(mut self, mut emit: impl FnMut(String, u32, u32) -> Result<()>) -> Result<()> {
+        // A single run already fits in the sort budget. Consume it directly
+        // instead of writing and re-reading an LZ4 frame per reducer.
+        if self.paths.is_empty() {
+            self.mem.sort_unstable();
+            for row in self.mem {
+                emit(row.key, row.doc, row.score)?;
+            }
+            fs::remove_dir(&self.dir)?;
+            return Ok(());
+        }
         self.flush()?;
         drop(self.mem);
         let mut paths = self.paths;
@@ -165,6 +178,36 @@ impl Runs {
         }
         merge(paths, |row| emit(row.key, row.doc, row.score))?;
         fs::remove_dir(&self.dir)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_and_many_spilled_runs_have_the_same_order() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let run = |spill| -> Result<Vec<_>> {
+            let mut runs = Runs::new(tmp.path().join("test"))?;
+            for i in (0..135).rev() {
+                let key = ["rue", "rue de la paix", "𐐀", "\u{e100}", "école"][i % 5];
+                runs.push(key.to_owned(), (i % 13) as u32, i as u32)?;
+                if spill && i % 2 == 0 {
+                    runs.flush()?;
+                }
+            }
+            let mut rows = vec![];
+            runs.drain(|key, doc, score| {
+                rows.push((key, doc, score));
+                Ok(())
+            })?;
+            Ok(rows)
+        };
+        let expected = run(false)?;
+        assert_eq!(expected.len(), 135);
+        assert_eq!(run(true)?, expected);
         Ok(())
     }
 }
