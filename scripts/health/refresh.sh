@@ -26,3 +26,10 @@ PY
 python scripts/health/collect.py "$stage/inputs" "$stage/osm" |
   "$binary" health "$stage/inputs" "$stage/output"
 python scripts/health/activate.py "$stage/output" "$base/current"
+# Only the publisher needs the R2 credentials.
+if [[ -f .env ]]; then
+  set -a
+  source ./.env
+  set +a
+fi
+python scripts/health/publish.py "$base/current"

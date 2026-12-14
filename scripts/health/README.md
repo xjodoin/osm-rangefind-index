@@ -45,25 +45,20 @@ consumer locally too. Preserve the notices when distributing data.
 
 ## TakeCare
 
-Mount the full directory read-only at RANGEFIND_HEALTH_DIR or use the SSH
-pull client from the index checkout. Use a private, dedicated data directory.
-The client requires an existing known host and noninteractive key access.
-It checks the manifest first and downloads only changed releases. It retains
-the previous release and backs up regular files under before-sync on conversion.
-The following commands use a shell variable INDEX_HOST for the SSH destination.
+TakeCare reads [the remote manifest](https://osm.rangefind.dev/canada/health/manifest.json).
+Fetch each partition from the same directory using its SHA-256 hex digest
+followed by `.json.gz`. Verify the compressed bytes before decompressing.
+Clients can retain a verified partition during network outages. The manifest
+includes attribution and licence text. No local mount or SSH sync is needed.
 
-```sh
-remote="$INDEX_HOST:/srv/osm-rangefind-index/work/health/current"
-python3 scripts/health/sync.py "$remote" ../GreyBox-A/rangefind-health
-# Optional macOS login agent, every six hours while logged in
-python3 scripts/health/install-macos.py "$remote" ../GreyBox-A/rangefind-health
-launchctl print "gui/$(id -u)/dev.rangefind.health-sync"
-```
-
-The agent copies the client to ~/Library/Application Support/Rangefind and
-logs to ~/Library/Logs/dev.rangefind.health-sync.log. Rerun the installer to
-change the destination or update the client. To remove it, boot out the agent
-with launchctl and remove ~/Library/LaunchAgents/dev.rangefind.health-sync.plist.
+The weekly job reads R2 credentials from the index host's existing .env after
+validation. Only publish public directory records. Never add TakeCare database
+records, patient data or queries to this pipeline. The publisher checks every
+uploaded partition before a conditional manifest write. To retry a failed
+publication without downloading the sources again, load the R2 environment
+and run `work/health/venv/bin/python scripts/health/publish.py work/health/current`.
+A rollback of the local symlink does not replace the public manifest. Rebuild
+the corrected inputs with a fresh timestamp to promote a replacement.
 
 Run against the local test database from GreyBox-A to verify all resource types.
 

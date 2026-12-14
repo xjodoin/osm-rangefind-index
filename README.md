@@ -387,5 +387,4 @@ to rank localities and resolve qualified hospital names.
 The [health refresh service](scripts/health/README.md) rebuilds seven typed
 Rangefind partitions weekly from the Canadian OSM exports, Overture Places,
 Québec M02, Ontario MOHSERLO, HealthLink BC and Statistics Canada ODHF.
-It validates each release before switching the private directory and supports
-an authenticated SSH pull into the TakeCare data mount.
+It verifies each partition before publishing the [Canadian health manifest](https://osm.rangefind.dev/canada/health/manifest.json) for TakeCare.
