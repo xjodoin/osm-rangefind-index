@@ -1,5 +1,7 @@
 //! Durable stage transitions. Never advance a fingerprint before the output
 //! is closed and installed, or an upload identity before its manifest lands.
+mod bounds;
+pub(crate) use bounds::refresh_coverage;
 mod downloads;
 mod early;
 mod overlap;
@@ -1088,15 +1090,53 @@ impl Workers<'_, '_> {
         Ok(dest)
     }
 }
+// A sharded root only needs field names. Facet counts and codes remain
+// local to each generation, including a pinned sibling's retained metadata.
+fn intersect_facets(
+    common: &mut Option<serde_json::Map<String, Value>>,
+    path: &Path,
+    m: &Value,
+) -> Result<()> {
+    let mut retain = |leaf: &Value| {
+        let fields = &leaf["facets"];
+        if let Some(names) = common {
+            names.retain(|key, _| fields.get(key).is_some());
+        } else {
+            let mut names = serde_json::Map::new();
+            if let Some(fields) = fields.as_object() {
+                for key in fields.keys() {
+                    names.insert(key.clone(), json!({}));
+                }
+            }
+            *common = Some(names);
+        }
+    };
+    if let Some(rows) = m["generations"].as_array() {
+        for n in 0..rows.len() {
+            let name = if n == 0 {
+                "manifest.gen0000.min.json".to_owned()
+            } else {
+                format!("gen-{n:04}/manifest.min.json")
+            };
+            retain(&read(&path.join(name))?);
+        }
+    } else {
+        retain(m);
+    }
+    Ok(())
+}
+
 impl Job<'_> {
     fn root_manifest(&mut self, paths: &[PathBuf], stats: &Value, ids: &[String]) -> Result<Value> {
         let mut shards = vec![];
         let mut total = 0u64;
         let mut first = Value::Null;
         let mut shared_key = None;
+        let mut facets = None;
         for (r, path) in self.regions.iter().zip(paths) {
             let k = id(r);
             let m = read(&path.join("manifest.min.json"))?;
+            intersect_facets(&mut facets, path, &m)?;
             if k == "united-kingdom"
                 && shared::pinned(shared::CHILD, &m["generations"][0])?.is_some()
             {
@@ -1122,6 +1162,7 @@ impl Job<'_> {
             };
             let mut s = json!({"id":k,"path":format!("shards/{k}/"),"manifest":"manifest.min.json","total":n,"bbox":bbox,"features":{}});
             attach_coverage(&mut s, &m);
+            bounds::reuse(path, &mut s, &m)?;
             if r["groups"].is_array() {
                 s["groups"] = r["groups"].clone();
             }
@@ -1140,7 +1181,7 @@ impl Job<'_> {
         for key in ["region", "data_version", "source_url", "additional_sources"] {
             meta.as_object_mut().unwrap().remove(key);
         }
-        let mut root = json!({"format":"rangefind-sharded-v1","built_at":now(),"total":total,"shards":shards,"numbers":first["numbers"],"booleans":first["booleans"],"geo":first["geo"],"scoring_stats":{"total":stats["total"],"df_terms":stats["df_terms"]},"features":features,"meta":meta,"endpoints":self.endpoints()});
+        let mut root = json!({"format":"rangefind-sharded-v1","built_at":now(),"total":total,"shards":shards,"numbers":first["numbers"],"booleans":first["booleans"],"geo":first["geo"],"scoring_stats":{"total":stats["total"],"df_terms":stats["df_terms"]},"features":features,"facets":facets,"meta":meta,"endpoints":self.endpoints()});
         let key = digest(&json!([
             ids.iter()
                 .map(|k| &self.db["regions"][k]["builtFingerprint"])
@@ -1913,7 +1954,11 @@ mod tests {
                 .bytes
                 .is_none());
             let root = store.previous("manifest.min.json")?.bytes.unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&root)?["total"], 12);
+            let root = serde_json::from_slice::<Value>(&root)?;
+            assert_eq!(root["total"], 12);
+            for field in ["wheelchair", "payment_contactless"] {
+                assert_eq!(root["facets"][field], json!({}));
+            }
             for map in ["docs/id-map.jsonl.gz", "gen-0001/docs/id-map.jsonl.gz"] {
                 assert!(store
                     .previous(&format!("shards/quebec/{map}"))?

@@ -853,6 +853,8 @@ impl Columns {
             });
             if i < 2 {
                 codes[i] = scalar;
+            } else {
+                filters.detail(key, scalar, index);
             }
         }
         filters.add(codes);

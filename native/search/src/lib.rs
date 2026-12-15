@@ -1,6 +1,7 @@
 mod analysis;
 pub mod binary;
 mod capsules;
+pub mod coverage;
 mod docs;
 mod generations;
 mod geo;

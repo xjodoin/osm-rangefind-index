@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod canada;
+mod coverage;
 mod documents;
 mod extract;
 mod gc;
@@ -141,6 +142,15 @@ struct Options {
 }
 #[derive(clap::Subcommand, Debug)]
 enum Command {
+    /// Recompute spatial routing bounds from all-points indexes under the launcher lock.
+    RepairCoverage {
+        #[arg(long)]
+        base: String,
+        #[arg(long, value_delimiter = ',', required = true)]
+        regions: Vec<String>,
+        #[arg(long)]
+        upload: bool,
+    },
     /// Reconcile public status for an existing worker without taking the builder lock.
     SyncStatus {
         #[arg(long)]
@@ -332,6 +342,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let _lock = Lock::acquire(&args.work)?;
+    if let Some(Command::RepairCoverage {
+        base,
+        regions,
+        upload,
+    }) = &args.command
+    {
+        ensure!(!(*upload && args.no_upload), "conflicting upload flags");
+        return pipeline::refresh_coverage(&args.work, base, regions, *upload);
+    }
     if let Some(Command::Lexicon { upload, regions }) = &args.command {
         return pipeline::lexicon(&args.work, *upload, regions);
     }

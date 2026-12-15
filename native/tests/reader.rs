@@ -258,3 +258,74 @@ fn health_cli_and_native_search() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn combined_accessibility_constraints_precede_the_nearest_limit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("index");
+    let source = tmp.path().join("cafes.jsonl");
+    let mut docs = vec![];
+    for i in 0..256 {
+        let lat = 45.5 + i as f64 * 0.0001;
+        let mut doc = json!({
+            "id":format!("node/{i}"),"category":"amenity","type":"cafe",
+            "name":format!("Café {i}"),"search_name":format!("Café {i}"),
+            "lat":lat,"lon":-73.5,"geo_lat":lat,"geo_lon":-73.5
+        });
+        if i == 200 {
+            doc["details"] = json!({"wheelchair":"yes","payment_contactless":"yes"});
+        } else if i == 201 {
+            doc["details"] = json!({"wheelchair":"designated","payment_contactless":"yes"});
+        } else if i % 2 == 0 {
+            doc["details"] = json!({"wheelchair":"yes","payment_cards":"yes"});
+        } else {
+            doc["details"] = json!({"wheelchair":"limited","payment_contactless":"yes"});
+        }
+        docs.push(doc);
+    }
+    write(&source, &docs)?;
+    let mut m = rf_search::build(
+        &source,
+        &dir,
+        &json!({"docPageSize":8,"adaptiveDocPages":true,"mixedDocPages":true}),
+    )?;
+    let file = m["lazy_manifests"]["filter_bitmaps"]
+        .as_str()
+        .context("bitmap directory")?;
+    let meta: Value = serde_json::from_reader(GzDecoder::new(fs::File::open(dir.join(file))?))?;
+    assert_eq!(
+        meta["fields"]["wheelchair"]["values"]
+            .as_object()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        meta["fields"]["payment_contactless"]["values"]["1"]["count"],
+        129
+    );
+    let query = json!({"q":"wheelchair-accessible cafe with contactless","near":{"lat":45.5,"lon":-73.5},"size":18});
+    let run = || -> Result<Vec<Value>> {
+        let transport = Rc::new(FileTransport::new());
+        let reader = Engine::open_blocking(
+            transport.clone(),
+            &format!("{}/", dir.display()),
+            Default::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let response = call(&reader, "osm.search", query.clone())?;
+        eprintln!("Combined constraint reads {:?}", transport.stats());
+        Ok(response["results"]
+            .as_array()
+            .context("missing hits")?
+            .clone())
+    };
+    let hits = run()?;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["id"], "node/200");
+    assert_eq!(hits[1]["id"], "node/201");
+    m["lazy_manifests"]["filter_bitmaps"] = Value::Null;
+    fs::write(dir.join("manifest.min.json"), serde_json::to_vec(&m)?)?;
+    assert_eq!(hits, run()?);
+    Ok(())
+}

@@ -82,37 +82,12 @@ fn split(points: &mut [Point], size: usize) {
     split(lo, size);
     split(hi, size);
 }
-// Reuse the first three existing KD splits. Round each bound outwards
-// to a hundredth of a degree to keep the worldwide root small.
-fn coverage(points: &[Point], size: usize, depth: usize, boxes: &mut Vec<[f64; 4]>) {
-    // A leaf straddling the date line would otherwise span the globe.
-    if depth == 3 {
-        let all = Bounds::of(points);
-        if all.east.abs_diff(all.west) > 1_800_000_000 {
-            let mut bands: [Option<Bounds>; 8] = [None; 8];
-            for p in points {
-                let i = ((p.lon as i64 + 1_800_000_000) / 450_000_000) as usize;
-                let b = bands[i].get_or_insert_with(|| Bounds::of(std::slice::from_ref(p)));
-                b.south = b.south.min(p.lat);
-                b.north = b.north.max(p.lat);
-                b.west = b.west.min(p.lon);
-                b.east = b.east.max(p.lon);
-            }
-            boxes.extend(bands.into_iter().flatten().map(rounded));
-            return;
-        }
+fn coverage(points: &[Point]) -> Vec<[f64; 4]> {
+    let mut bounds = crate::coverage::Coverage::default();
+    for p in points {
+        bounds.include([p.lat, p.lon, p.lat, p.lon]);
     }
-    if depth > 0 && points.len() > size {
-        let (lo, hi) = points.split_at(points.len().div_ceil(size) / 2 * size);
-        coverage(lo, size, depth - 1, boxes);
-        coverage(hi, size, depth - 1, boxes);
-        return;
-    }
-    boxes.push(rounded(Bounds::of(points)));
-}
-fn rounded(b: Bounds) -> [f64; 4] {
-    let down = |n: i32| f64::from(n.div_euclid(100_000)) / 100.;
-    [down(b.south), down(b.west), -down(-b.north), -down(-b.east)]
+    bounds.finish()
 }
 
 fn leaf(
@@ -200,8 +175,7 @@ impl Points {
         let root = Bounds::of(points);
         let size = size.clamp(32, 8192);
         split(points, size);
-        let mut boxes = Vec::new();
-        coverage(points, size, 3, &mut boxes);
+        let boxes = coverage(points);
         let mut capsules = pointers
             .map(|p| Capsules::new(dir, p, points.iter().map(|p| p.doc)))
             .transpose()?;
@@ -422,8 +396,7 @@ mod coverage_tests {
             })
             .collect::<Vec<_>>();
         split(&mut points, 32);
-        let mut boxes = vec![];
-        coverage(&points, 32, 3, &mut boxes);
+        let boxes = coverage(&points);
         assert_eq!(boxes.len(), 2);
         for p in points {
             let (y, x) = (p.lat as f64 / 1e7, p.lon as f64 / 1e7);

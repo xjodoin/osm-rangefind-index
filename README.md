@@ -202,6 +202,21 @@ requires a complete baseline for the rest of the configured shards.
 The lexicon command stages updated roots under `work/root-refresh` using the
 retained native vocabularies. Add `--upload` to replace matching public roots.
 
+To tighten routing bounds on existing single-generation shards, run the
+following with the normal R2 environment and launcher work directory.
+
+```sh
+work/native/osm-indexer --work work repair-coverage \
+  --base https://osm.rangefind.dev/ --regions alberta,quebec
+```
+
+The default run verifies the two live roots, the retained compact manifests
+and the complete zoom-15 point index. A local mirror can replace the URL.
+Use `--upload` to publish the bounds with conditional writes and readback.
+The command takes the launcher lock and leaves session progress intact.
+Future root builds reuse the bounds only while the shard hash matches.
+Shards with multiple generations keep their existing coverage.
+
 ## Scheduling (systemd)
 
 By default the weekend timer starts Saturday at

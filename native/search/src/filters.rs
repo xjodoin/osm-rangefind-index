@@ -3,11 +3,33 @@
 use crate::binary::{object, Encode, Packs};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 const FIELDS: [&str; 2] = ["category", "type"];
+// Keep a bounded posting list while building rarely tagged detail facets.
+// Publish either every code for a field or none. Older readers may treat a
+// partial group of matching codes as complete.
+#[derive(Default)]
+struct SparseFacet {
+    rows: BTreeMap<u16, Vec<u32>>,
+    count: usize,
+}
+
+impl SparseFacet {
+    fn add(&mut self, code: Option<u16>, doc: u32) {
+        if self.count >= 262_144 || !matches!(code, Some(1..=16)) {
+            self.rows.clear();
+            self.count = usize::MAX;
+            return;
+        }
+        self.rows.entry(code.unwrap()).or_default().push(doc);
+        self.count += 1;
+    }
+}
+
 #[derive(Default)]
 pub struct Filters {
     codes: Vec<[u16; 2]>,
+    details: BTreeMap<&'static str, SparseFacet>,
     pub active: [bool; 2],
     words: [usize; 2],
     top: [Vec<u16>; 2],
@@ -24,6 +46,25 @@ impl Filters {
             self.active[i] &= c.is_some();
         }
         self.codes.push(codes.map(Option::unwrap_or_default))
+    }
+    pub fn detail(&mut self, field: &'static str, code: Option<u16>, doc: u32) {
+        if code != Some(0)
+            && matches!(
+                field,
+                "wheelchair"
+                    | "toilets_wheelchair"
+                    | "payment_contactless"
+                    | "delivery"
+                    | "takeaway"
+                    | "drive_through"
+                    | "outdoor_seating"
+                    | "internet_access"
+                    | "reservation"
+                    | "fee"
+            )
+        {
+            self.details.entry(field).or_default().add(code, doc);
+        }
     }
     pub fn kind(&self, doc: u32) -> u16 {
         self.codes[doc as usize][1]
@@ -98,6 +139,25 @@ impl Filters {
             if size > 1 {
                 fields[name] = json!({"name":name,"kind":"facet","values":values});
             }
+        }
+        for (name, facet) in std::mem::take(&mut self.details) {
+            if facet.rows.is_empty() {
+                continue;
+            }
+            let mut values = json!({});
+            let mut map = vec![0u8; total.div_ceil(8) + 12];
+            map[..4].copy_from_slice(b"RFBM");
+            map[4..8].copy_from_slice(&1u32.to_le_bytes());
+            map[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+            for (code, docs) in facet.rows {
+                map[12..].fill(0);
+                for &doc in &docs {
+                    map[12 + (doc as usize >> 3)] |= 1 << (doc & 7);
+                }
+                let p = packs.append(&map)?;
+                values[code.to_string()] = json!({"count":docs.len(),"packIndex":p.pack,"offset":p.start,"length":p.len,"physicalLength":p.len,"logicalLength":p.raw,"checksum":{"algorithm":"sha256","value":hex::encode(p.hash)}});
+            }
+            fields[name] = json!({"name":name,"kind":"facet","values":values});
         }
         let table = packs.finish()?;
         for field in fields.as_object_mut().unwrap().values_mut() {
