@@ -108,3 +108,78 @@ for adjacent hits. In an Andorra test, a second preview request consumed
 1,088 instead of 17,389 bytes, and detail reads consumed 3,058 instead
 of 31,225. Five simultaneous selections used nine requests instead of
 twenty, increasing payload from 12,718 to 13,128 bytes.
+
+## Pre-publication reader checks
+
+The release-mode test builds 4,096 synthetic places and addresses with mixed
+document pages. It stages the binary payloads in an in-memory object store,
+then measures 31 validations per mode, excluding construction and upload.
+The original gate used the same fixture on revision `0deeb69`.
+
+| Gate | Median ms | p95 ms |
+| --- | ---: | ---: |
+| Original, fresh reader | 0.804 | 0.927 |
+| Added autocomplete, reverse geocoding and facet checks, fresh reader | 0.988 | 1.321 |
+| New gate with a valid cached proof and fresh inventory | 0.336 | 0.378 |
+
+The median overhead was 0.184 ms locally. Production object reads also incur
+network latency. The gate streams each facet pack and directory page to
+validate its hash. When the shard contains autocomplete keys, it samples a
+known prefix. For a geographic anchor, it runs reverse geocoding. A point of
+interest may have no nearby address or locality, so an empty response must
+then pass a nearest-point lookup. Civic-only imports without geo postings
+can still pass the dictionary, document and search checks.
+
+The fault test changes the last byte of the facet pack, autocomplete lexicon
+and geographic point pack in turn. Each equal-length change invalidated
+the cached proof and blocked verification while the previous manifest stayed
+in place. A mismatched compact facet root also failed.
+
+Run from `native/` with the following command.
+
+```sh
+cargo test --locked --release -p osm-indexer --bin osm-indexer pipeline::verify -- --include-ignored --nocapture --test-threads=1
+```
+
+## Streaming and overlapping regions
+
+Release tests on macOS arm64, December 15, 2026. These fixtures measure
+specific pipeline stages. They cannot predict wall time or storage for all
+310 regions.
+
+| Experiment | Before | After |
+| --- | ---: | ---: |
+| Eight builds with uploads, checks and pruning, median of three runs | 2.018 s | 1.152 s |
+| UK sample build, median of three runs | 975 ms | 720 ms |
+| Additional UK binary pack bytes with the GB index already present | 7,763,290 | 55,564 |
+
+The pipeline replay uses eight 4,096-record builds and a memory store
+with 2 ms of simulated latency for PUT, GET and LIST. Publication order
+is asserted in both modes. Production permits one background upload for
+light shards up to 512 MiB with two workers and sufficient memory and
+disk headroom. Heavy builds still take an exclusive slot. Upload errors
+prevent subsequent promotions. The replay excludes root updates, road
+graphs and acquisition.
+
+The regional comparison uses the first 30,000 records from each saved
+December 5 GB and UK enriched corpus. Exactly 29,894 IDs and payloads
+matched. The UK shard reuses a pinned GB snapshot, excludes 106 base
+records and adds 106 records. The incremental storage was 118,680 bytes
+including the UK metadata and both pinned manifests. This measures the
+additional UK data on this particular sample. Old objects remain subject
+to the normal cleanup grace period.
+
+Sharing requires a verified, pruned single-generation GB build with
+matching scoring statistics. Existing checkpoints remain readable when
+the owner changes. An unsuitable diff leaves a verified staged UK shard
+intact. New inputs without a usable shared base follow the ordinary
+regional build path. The tests check UK-only results, replacements,
+deletions, cleanup reachability, restart and loss of a shared pack.
+
+Run from native with the sample directory containing great-britain.gz
+and united-kingdom.gz in the native enriched JSONL format.
+
+```sh
+cargo test --release --locked --bin osm-indexer benchmark_overlap -- --ignored --nocapture
+RF_OVERLAP_DIR=/path/to/samples cargo test --release --locked --bin osm-indexer benchmark_shared -- --ignored --nocapture
+```

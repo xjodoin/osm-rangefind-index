@@ -41,7 +41,7 @@ impl Binary for Vec<u8> {
         self.z(a[1] as i64 - b[1] as i64)
     }
 }
-fn gzip(compressor: &mut Compressor, data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn gzip(compressor: &mut Compressor, data: &[u8]) -> Result<Vec<u8>> {
     let mut out = vec![0; compressor.gzip_compress_bound(data.len())];
     let bytes = compressor
         .gzip_compress(data, &mut out)
@@ -77,6 +77,7 @@ impl Pointer {
 struct Pack {
     buffer: Vec<u8>,
     index: usize,
+    prefix: usize,
 }
 struct Writer {
     id: String,
@@ -104,7 +105,7 @@ impl Writer {
         if !pack.buffer.is_empty() {
             self.names[pack.index] = object(
                 &self.path,
-                &format!("{:04}", pack.index),
+                &format!("{:04}", pack.prefix),
                 &pack.buffer,
                 ".gz",
             )?;
@@ -113,20 +114,32 @@ impl Writer {
         Ok(())
     }
     fn add(&mut self, c: &mut Compressor, stream: usize, raw: &[u8]) -> Result<Pointer> {
-        let compressed = gzip(c, raw)?;
+        self.add_compressed(stream, raw.len(), gzip(c, raw)?, None)
+    }
+    fn add_compressed(
+        &mut self,
+        stream: usize,
+        logical: usize,
+        compressed: Vec<u8>,
+        leaf_id: Option<usize>,
+    ) -> Result<Pointer> {
         if self.packs[stream].buffer.len() + compressed.len() > self.capacity {
             self.flush(stream)?
         }
         let pack = &mut self.packs[stream];
         if pack.buffer.is_empty() {
             pack.index = self.names.len();
+            // The directory still addresses packs by ordinal. Name leaf
+            // packs by their first leaf so an earlier spill cannot rename
+            // every later object. Numeric prefixes are reader/GC compatible.
+            pack.prefix = leaf_id.map_or(pack.index, |id| id * 2 + stream);
             self.names.push(String::new())
         }
         let result = Pointer {
             index: pack.index,
             offset: pack.buffer.len(),
             length: compressed.len(),
-            logical: raw.len(),
+            logical,
             digest: Sha256::digest(&compressed).into(),
         };
         pack.buffer.extend(compressed);
@@ -398,20 +411,6 @@ fn encode_tables(data: &mut Vec<u8>, t: &Tables, buckets: &[Bucket]) {
         }
     }
 }
-fn source_hash(g: &Graph) -> String {
-    let mut hash = Sha256::new();
-    for p in &g.nodes {
-        hash.update(p[0].to_le_bytes())
-    }
-    for e in &g.edges {
-        hash.update(e.from.to_le_bytes())
-    }
-    for e in &g.edges {
-        hash.update(e.weight.to_le_bytes())
-    }
-    format!("{:x}", hash.finalize())
-}
-
 pub(crate) fn write(
     out: &Path,
     mut g: Graph,
@@ -430,7 +429,10 @@ pub(crate) fn write(
     let estimated = (pbf_bytes as usize)
         .div_ceil(pbf_part)
         .min(option("maxShards", 8));
-    let source = source_hash(&g);
+    // Segment references are relative to the leaf layout. Cover both
+    // coordinates and directed edges in the published order so a changed
+    // partition cannot accidentally identify itself as the previous graph.
+    let mut source = Sha256::new().chain_update(b"rfroutegraph-v1/leaf-data/");
     let layout = Layout::new(&mut g, size, fanout, top);
     let buckets = buckets(mode, config, &g.tables)?;
     let shard_count = option("shards", estimated).clamp(1, layout.top_cells());
@@ -447,12 +449,20 @@ pub(crate) fn write(
     let mut c = Compressor::new(CompressionLvl::new(9).unwrap());
     let top_width = *layout.widths.last().unwrap();
     let shard = |leaf: usize| leaf / top_width * shard_count / layout.top_cells();
+    // Deterministic checkpoints keep a local size change from shifting
+    // pack boundaries throughout a shard. Each leaf is roughly 10-20 KiB
+    // per stream. Honor the existing hard cap for unusually dense leaves.
+    let group = (pack_size / (64 * 1024)).max(8);
     let mut directory = Vec::new();
     directory.v(layout.leaves.len());
     for (id, range) in layout.leaves.iter().enumerate() {
         let b = bounds(g.nodes[range.clone()].iter().copied());
         let (data, geometry) = leaf(&g, &layout, id, b);
         let w = &mut writers[shard(id)];
+        if id % group == 0 {
+            w.flush(0)?;
+            w.flush(1)?;
+        }
         directory.v(range.start);
         directory.v(range.len());
         for d in 0..2 {
@@ -460,8 +470,16 @@ pub(crate) fn write(
             directory.v(span(b, d))
         }
         directory.v(shard(id));
-        w.add(&mut c, 0, &data)?.encode(&mut directory);
-        w.add(&mut c, 1, &geometry)?.encode(&mut directory);
+        for (stream, raw) in [&data, &geometry].into_iter().enumerate() {
+            source.update((raw.len() as u64).to_le_bytes());
+            source.update(raw);
+            let bytes = match reuse.as_deref_mut() {
+                Some(cache) => cache.gzip(&mut c, raw)?,
+                None => gzip(&mut c, raw)?,
+            };
+            let pointer = w.add_compressed(stream, raw.len(), bytes, Some(id))?;
+            pointer.encode(&mut directory);
+        }
     }
 
     // Overlays need the directed topology and physical limits only. Free
@@ -532,7 +550,7 @@ pub(crate) fn write(
     let mut root = b"RFRT".to_vec();
     root.v(12);
     root.string("rfroutegraph-v1");
-    root.string(&source);
+    root.string(&format!("{:x}", source.finalize()));
     root.v(g.nodes.len());
     root.v(g.edges.len());
     let fanouts = vec![fanout; layout.widths.len() - 1];

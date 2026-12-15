@@ -2,9 +2,11 @@
 //! is closed and installed, or an upload identity before its manifest lands.
 mod downloads;
 mod early;
+mod overlap;
 mod parallel;
 mod replication;
 mod resume;
+pub(crate) mod shared;
 pub(crate) mod status;
 pub(crate) mod verify;
 use crate::{
@@ -611,7 +613,8 @@ impl Workers<'_, '_> {
                     other => other?,
                 };
                 let mut job = self.lock();
-                job.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"manifest":manifest,"neighbors":config["portalRegions"],"dataVersion":source.modified});
+                let cells = roads.partition_stats();
+                job.db["regions"][k]["roadIndexes"][&profile] = json!({"builtFingerprint":identity,"partitions":{"reused":cells.reused,"rebuilt":cells.rebuilt,"gzipReused":cells.gzip_reused,"cacheBytes":cells.bytes},"manifest":manifest,"neighbors":config["portalRegions"],"dataVersion":source.modified});
                 job.checkpoint()?;
             }
             if let Some(store) = &self.store {
@@ -808,6 +811,15 @@ impl Workers<'_, '_> {
         stats_key: &str,
         early: bool,
     ) -> Result<PathBuf> {
+        let (dest, identity) = self.prepare_search(region, stats, stats_key)?;
+        self.upload_search(id(region), dest, identity, early)
+    }
+    fn prepare_search(
+        &self,
+        region: &Value,
+        stats: &Path,
+        stats_key: &str,
+    ) -> Result<(PathBuf, String)> {
         let k = id(region);
         let prefix = format!("shards/{k}");
         let dest = self.root.join(&prefix);
@@ -861,7 +873,22 @@ impl Workers<'_, '_> {
                     })?;
             }
         }
-        if !reused || missing {
+        // The UK may have been built first. Rebase a verified, staged UK
+        // shard only once GB is durable. A failed conversion never swaps
+        // the active directory or invalidates the old checkpoint.
+        let rebase = k == "united-kingdom"
+            && reused
+            && !missing
+            && !published
+            && !self.args.finalize_only
+            && entry["stagedFingerprint"] == identity
+            && read(&dest.join("manifest.min.json"))?["generations"].is_null();
+        let shared = if !reused || missing || rebase {
+            self.shared_base(region, stats_key)?
+        } else {
+            None
+        };
+        if !reused || missing || shared.is_some() {
             ensure!(
                 !self.args.finalize_only,
                 "stale shard during finalization: {k}"
@@ -921,19 +948,56 @@ impl Workers<'_, '_> {
                 .max(docs.as_u64().unwrap_or(0).saturating_mul(800));
             self.progress("building", k)?;
             let corpus = self.lock().corpus(k);
-            self.budget
+            if rebase && !self.budget.available(&self.args.work, self.reserve, extra) {
+                return Ok((dest, identity));
+            }
+            let converted = self
+                .budget
                 .with_room(&self.args.work, self.reserve, extra, || {
-                    stage(&dest, |tmp| {
-                        let m = if update {
+                    let attempt = stage(&dest, |tmp| {
+                        let m = if let Some((owner, old)) = &shared {
+                            shared::build(owner, old, &corpus, tmp, &config)?
+                        } else if update {
                             rf_search::update(&dest, &base, &corpus, tmp, &config)?
                         } else {
                             rf_search::build(&corpus, tmp, &config)?
                         };
                         ensure!(m["total"] == docs, "{k} shard lost documents");
                         save(&tmp.join("_build/identity.json"), &json!(identity))?;
+                        if rebase {
+                            let store = self.store.as_ref().context("missing store")?;
+                            store.upload_tree(tmp, &prefix, Tree::SearchPacks)?;
+                            ensure!(
+                                verify::shard(store, tmp, &prefix, &entry["builtFingerprint"])?,
+                                "incomplete shared UK shard"
+                            );
+                            prune_shard(tmp)?;
+                        }
                         Ok(m)
-                    })
-                })?;
+                    });
+                    match attempt {
+                        Err(e) if e.is::<shared::NoDelta>() && !rebase => stage(&dest, |tmp| {
+                            let m = rf_search::build(&corpus, tmp, &config)?;
+                            ensure!(m["total"] == docs, "{k} shard lost documents");
+                            save(&tmp.join("_build/identity.json"), &json!(identity))?;
+                            Ok(m)
+                        }),
+                        other => other,
+                    }
+                });
+            if rebase {
+                if let Err(e) = converted {
+                    recover(&dest)?;
+                    self.check()?;
+                    ensure!(
+                        read(&dest.join("_build/identity.json"))? == identity,
+                        "missing previous UK checkpoint"
+                    );
+                    eprintln!("[{}] keeping verified UK checkpoint: {e:#}", now());
+                }
+                return Ok((dest, identity));
+            }
+            converted?;
             let mut job = self.lock();
             let entry = &mut job.db["regions"][k];
             entry["builtCorpusKey"] = entry["corpusKey"].clone();
@@ -949,8 +1013,24 @@ impl Workers<'_, '_> {
             entry["stagedFingerprint"] = Value::Null;
             job.checkpoint()?;
         }
+        Ok((dest, identity))
+    }
+    fn upload_search(
+        &self,
+        k: &str,
+        dest: PathBuf,
+        identity: String,
+        early: bool,
+    ) -> Result<PathBuf> {
+        self.check()?;
+        let prefix = format!("shards/{k}");
         if let Some(store) = &self.store {
             let row = self.lock().db["regions"][k].clone();
+            ensure!(
+                row["builtFingerprint"] == identity
+                    && read(&dest.join("_build/identity.json"))? == identity,
+                "changed build awaiting upload for {k}"
+            );
             let staged = row["stagedFingerprint"] == identity;
             if row["uploadedFingerprint"] == identity {
                 // The immutable graph was checked above. Repair missing
@@ -1013,9 +1093,15 @@ impl Job<'_> {
         let mut shards = vec![];
         let mut total = 0u64;
         let mut first = Value::Null;
+        let mut shared_key = None;
         for (r, path) in self.regions.iter().zip(paths) {
             let k = id(r);
             let m = read(&path.join("manifest.min.json"))?;
+            if k == "united-kingdom"
+                && shared::pinned(shared::CHILD, &m["generations"][0])?.is_some()
+            {
+                shared_key = Some(digest(&m["generations"]));
+            }
             if first.is_null() {
                 first = m.clone()
             }
@@ -1063,6 +1149,9 @@ impl Job<'_> {
             self.args.no_suggest_routing,
             self.args.no_category_lexicon
         ]));
+        // An optional late rebase keeps the same corpus identity but
+        // changes the ordinal hints in its routing sidecars.
+        let key = shared_key.map_or_else(|| key.clone(), |d| digest(&json!([key, d])));
         let cache = self.work.join("routing.json");
         let cached = load(&cache, Value::Null)?;
         let mut blocks = json!({});

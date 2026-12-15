@@ -290,6 +290,22 @@ impl Store {
                 .to_str()
                 .context("invalid output name")?
                 .replace('\\', "/");
+            // The shared base pair lives at a pinned sibling URL. Keep the
+            // local mirrors out of the previous UK generation's namespace.
+            if mode == Tree::SearchMetadata
+                && prefix == crate::pipeline::shared::CHILD
+                && matches!(
+                    relative.as_str(),
+                    "manifest.gen0000.json" | "manifest.gen0000.min.json"
+                )
+                && crate::pipeline::shared::pinned(
+                    prefix,
+                    &crate::read(&dir.join("manifest.min.json"))?["generations"][0],
+                )?
+                .is_some()
+            {
+                continue;
+            }
             if mode == Tree::SearchMetadata && relative.ends_with("docs/id-map.jsonl.gz") {
                 // Only the native builder uses these local update maps. Keep
                 // publishing legacy maps when referenced by legacy manifests.

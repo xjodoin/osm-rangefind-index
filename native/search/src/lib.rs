@@ -6,7 +6,7 @@ mod generations;
 mod geo;
 mod geodelta;
 mod page_compression;
-pub use generations::{regroup, update};
+pub use generations::{regroup, try_update, update};
 use sha2::{Digest, Sha256};
 mod runs;
 mod scoring;

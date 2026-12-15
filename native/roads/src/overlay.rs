@@ -32,6 +32,48 @@ pub(crate) fn bounds(points: impl Iterator<Item = Point>) -> [i32; 4] {
     }
     b
 }
+fn grid_split(nodes: &[Point], perm: &mut [u32], dim: usize, max: usize) -> usize {
+    let n = perm.len();
+    let mid = n / 2;
+    let half_capacity = n.div_ceil(max).next_power_of_two() / 2 * max;
+    let lo = (mid - n / 16).max(n - half_capacity);
+    let hi = n - lo;
+    let key = |&id: &u32| {
+        let p = nodes[id as usize];
+        (p[dim], p[1 - dim], id)
+    };
+    // Outside the band the two nth selections have already separated
+    // the points. The full ordering also breaks ties independently of the
+    // traversal order, including turn-expanded copies of an intersection.
+    let (_, lower, rest) = perm.select_nth_unstable_by_key(lo - 1, key);
+    let (band, upper, _) = rest.select_nth_unstable_by_key(hi - lo, key);
+    let lower = key(lower);
+    let upper = key(upper);
+    if lower.0 == upper.0 && lower.1 == upper.1 {
+        // All points here coincide. A positional split is unavoidable.
+        if !band.is_empty() {
+            band.select_nth_unstable_by_key(mid - lo, key);
+        }
+        return mid;
+    }
+    let axis = if lower.0 == upper.0 { 1 - dim } else { dim };
+    let coord = |id: u32| (nodes[id as usize][axis] as u32) ^ (1 << 31);
+    let low = coord(lower.2);
+    let high = coord(upper.2);
+    // The highest differing bit picks the coarsest power-of-two boundary
+    // in (low, high]. Flip the sign bit to preserve signed ordering.
+    let bit = 1 << (31 - (low ^ high).leading_zeros());
+    let cut = high & !(bit - 1);
+    let mut left = 0;
+    for i in 0..band.len() {
+        if coord(band[i]) < cut {
+            band.swap(left, i);
+            left += 1;
+        }
+    }
+    lo + left
+}
+
 fn partition(
     nodes: &[Point],
     perm: &mut [u32],
@@ -47,35 +89,12 @@ fn partition(
     let [s, w, n, e] = bounds(perm.iter().map(|&i| nodes[i as usize]));
     let cos = ((s as f64 + n as f64) * 5e-8).to_radians().cos().max(0.05);
     let dim = usize::from((n as f64 - s as f64) < (e as f64 - w as f64) * cos);
-    let at = |v: u32| nodes[v as usize][dim];
-    let mid = perm.len() / 2;
-    // Identical tie splitting to the original KD layout. Co-located copies
-    // of an intersection get laid out together at the next recursion.
-    let (mut lo, mut hi) = (0, perm.len());
-    while lo + 1 < hi {
-        let pivot = at(perm[(lo + hi - 1) / 2]);
-        let (mut i, mut j) = (lo, hi);
-        while i < j {
-            while at(perm[i]) < pivot {
-                i += 1
-            }
-            while at(perm[j - 1]) > pivot {
-                j -= 1
-            }
-            if i < j {
-                perm.swap(i, j - 1);
-                i += 1;
-                j -= 1;
-            }
-        }
-        if mid < j {
-            hi = j
-        } else if mid >= i {
-            lo = i
-        } else {
-            break;
-        }
-    }
+    // Use a geographic cut within a bounded band around the median. Exact
+    // median ranks shift on almost every insertion, cascading through
+    // otherwise untouched subtrees. A dyadic grid line stays put until a
+    // quantile crosses it. Limit the band to remaining space in the two
+    // subtrees so neither half requires an extra level to meet the cap.
+    let mid = grid_split(nodes, perm, dim, max);
     let (a, b) = perm.split_at_mut(mid);
     partition(nodes, a, offset, max, leaves);
     partition(nodes, b, offset + mid, max, leaves);
@@ -507,4 +526,35 @@ struct Path {
     flags: u8,
     witnessed: bool,
     stamp: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_splits_handle_ties_and_capacity_boundaries_in_any_input_order() {
+        for count in [65, 127, 128, 129, 1000, 1024, 1025] {
+            for nodes in [
+                vec![[0, 0]; count],
+                (0..count as i32).map(|i| [0, i % 9 - 4]).collect(),
+                (0..count as i32)
+                    .map(|i| [i % 7, if i % 2 == 1 { i32::MAX } else { i32::MIN }])
+                    .collect(),
+            ] {
+                let split = |mut perm: Vec<u32>| {
+                    let mut leaves = Vec::new();
+                    partition(&nodes, &mut perm, 0, 64, &mut leaves);
+                    assert!(leaves.iter().all(|r| (1..=64).contains(&r.len())));
+                    assert_eq!(
+                        leaves.iter().cloned().flatten().collect::<Vec<_>>(),
+                        (0..count).collect::<Vec<_>>()
+                    );
+                    (perm, leaves)
+                };
+                let ids = 0..count as u32;
+                assert_eq!(split(ids.clone().collect()), split(ids.rev().collect()));
+            }
+        }
+    }
 }

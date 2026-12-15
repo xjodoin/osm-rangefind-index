@@ -194,6 +194,10 @@ impl Gate {
         light: bool,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        let _permit = self.enter(group, light)?;
+        f()
+    }
+    fn enter(&self, group: &Workers, light: bool) -> Result<Permit<'_>> {
         let mut slots = self.slots.lock().unwrap();
         let ticket = slots.next;
         slots.next += 1;
@@ -210,10 +214,10 @@ impl Gate {
         slots.active += 1;
         slots.exclusive = !light;
         drop(slots);
-        let _permit = Permit(self);
+        let permit = Permit(self);
         self.wake.notify_all();
         group.check()?;
-        f()
+        Ok(permit)
     }
 }
 
@@ -316,16 +320,45 @@ impl Workers<'_, '_> {
             let (tx, rx) = mpsc::sync_channel(2);
             let gate = &gate;
             let worker = scope.spawn(move || -> Result<()> {
-                for region in ready.into_iter().chain(rx) {
-                    let k = id(&region);
-                    self.check()?;
-                    let checked = if self.args.region_workers > 1 && self.headroom() {
-                        self.verify_ready(&region, &stats.key)
-                            .with_context(|| format!("checking staged search for {k}"))?
-                    } else {
-                        None
-                    };
-                    let finish = |dir: &Path, prior: &mut Roots| -> Result<()> {
+                // Keep a build permit until its upload, verification, root CAS
+                // and cleanup finish. An exclusive region remains a barrier.
+                let prior = Mutex::new(prior);
+                overlap::stream(
+                    ready.into_iter().chain(rx),
+                    |region| {
+                        let k = id(&region);
+                        self.check()?;
+                        let room = self.args.region_workers > 1 && self.headroom();
+                        if room {
+                            if let Some(dir) = self
+                                .verify_ready(&region, &stats.key)
+                                .with_context(|| format!("checking staged search for {k}"))?
+                            {
+                                return Ok(((k.to_owned(), dir, None, None), false));
+                            }
+                        }
+                        let light = parallel::light_shard(&self.lock().db["regions"][k]);
+                        let permit = gate.enter(self, light)?;
+                        let (dir, identity) = self
+                            .prepare_search(&region, &stats.path, &stats.key)
+                            .with_context(|| format!("building search for {k}"))?;
+                        let background = room && light && self.headroom() && overlap::fits(&dir)?;
+                        Ok((
+                            (k.to_owned(), dir, Some(identity), Some(permit)),
+                            background,
+                        ))
+                    },
+                    |(key, dir, identity, _permit)| {
+                        let k = key.as_str();
+                        let dir = if let Some(identity) = identity {
+                            self.upload_search(k, dir, identity, true)
+                                .with_context(|| format!("staging search for {k}"))?
+                        } else {
+                            dir
+                        };
+                        let dir = &dir;
+                        let mut lock = prior.lock().unwrap();
+                        let prior = &mut **lock;
                         let drift = self.lock().config["statsDriftRatio"]
                             .as_f64()
                             .unwrap_or(0.1);
@@ -354,20 +387,8 @@ impl Workers<'_, '_> {
                         }
                         self.retire_input(k, published)?;
                         self.finish(k)
-                    };
-                    if let Some(dir) = checked {
-                        finish(&dir, prior)?;
-                    } else {
-                        let light = parallel::light_shard(&self.lock().db["regions"][k]);
-                        gate.run(self, light, || {
-                            let dir = self
-                                .search(&region, &stats.path, &stats.key, true)
-                                .with_context(|| format!("staging search for {k}"))?;
-                            finish(&dir, prior)
-                        })?;
-                    }
-                }
-                Ok(())
+                    },
+                )
             });
             let result = acquire(Some(&tx), gate);
             drop(tx);

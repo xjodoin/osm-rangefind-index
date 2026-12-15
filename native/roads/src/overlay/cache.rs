@@ -1,4 +1,4 @@
-//! Private, one-generation memoization of exact cell contractions.
+//! Private, one-generation memoization of exact contractions and gzip members.
 //!
 //! Only the directed graph seen by Dijkstra matters. The outside world's
 //! influence is the set of boundary vertices, which is computed afresh from
@@ -24,12 +24,17 @@ pub const PARTITION_BYTES_PER_PROFILE: u64 = 8 * 1024 * 1024;
 // Bump if path ordering, witness semantics or the cache encoding changes.
 const MAGIC: &[u8; 8] = b"RFSHORT2";
 const MAX_CELL_BYTES: usize = 4 << 20;
+// An unused bit in the private entry's inflated length. Old entries
+// remain readable, and old versions safely reject these as oversized.
+const DELTA_WEIGHTS: u32 = 1 << 31;
+const MAX_PREDICTORS: usize = 65536;
 type Key = [u8; 32];
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PartitionStats {
     pub reused: usize,
     pub rebuilt: usize,
+    pub gzip_reused: usize,
     pub bytes: u64,
 }
 
@@ -95,15 +100,21 @@ struct Retained {
 }
 impl Retained {
     fn insert(&mut self, key: Key, cell: &Cell, entry: &[u8], budget: usize) {
+        let work = (cell.arcs.len() as u64)
+            .saturating_mul(cell.border.len() as u64)
+            .saturating_mul(cell.globals.len().ilog2() as u64 + 1);
+        self.retain(key, entry, budget, work.max(1));
+    }
+    fn retain(&mut self, key: Key, entry: &[u8], budget: usize, work: u64) {
         let cost = entry.len() + 36;
         let capacity = budget - MAGIC.len() - 32;
         if cost > capacity {
             return;
         }
-        let work = (cell.arcs.len() as u64)
-            .saturating_mul(cell.border.len() as u64)
-            .saturating_mul(cell.globals.len().ilog2() as u64 + 1);
-        let priority = (work.saturating_mul(1024) / cost as u64, key);
+        let priority = (
+            (work.saturating_mul(1024) / cost as u64).max(u64::from(work > 0)),
+            key,
+        );
         if self.entries.contains_key(&priority) {
             return;
         }
@@ -168,6 +179,39 @@ impl PartitionCache {
         }
     }
 
+    /// Secondary use of spare capacity. Shortcuts can always evict these
+    /// members, never the reverse. Input is the entire finalized RFRC/RFRP
+    /// body, including absolute node offsets and dictionary identifiers.
+    pub(crate) fn gzip(&mut self, c: &mut Compressor, raw: &[u8]) -> Result<Vec<u8>> {
+        let Some(codec) =
+            option_env!("RF_ROADS_GZIP_CODEC").filter(|_| raw.len() <= MAX_CELL_BYTES)
+        else {
+            return crate::encode::gzip(c, raw);
+        };
+        let key = Sha256::new()
+            .chain_update(b"roads/gzip/9/")
+            .chain_update(codec)
+            .chain_update(raw)
+            .finalize()
+            .into();
+        if let Some(range) = self.old.index.get(&key) {
+            let entry = &self.old.bytes[range.clone()];
+            let mut decoded = vec![0u8; raw.len()];
+            if self.decoder.gzip_decompress(entry, &mut decoded).ok() == Some(raw.len())
+                && decoded == raw
+            {
+                self.stats.gzip_reused += 1;
+                self.next.retain(key, entry, self.budget, 0);
+                return Ok(entry.to_vec());
+            }
+        }
+        let data = crate::encode::gzip(c, raw)?;
+        if data.len() <= MAX_CELL_BYTES {
+            self.next.retain(key, &data, self.budget, 0)
+        }
+        Ok(data)
+    }
+
     /// Arc order breaks equal-cost ties. Include it, terminal membership,
     /// effective bucket weights and the actual dimensions behind each id.
     /// Global node ids and dictionary indices may shift between builds.
@@ -194,7 +238,19 @@ impl PartitionCache {
         Sha256::digest(&raw).into()
     }
 
-    fn pack(&mut self, arcs: &[Arc], local: &[u32], limits: &Table<Limit>) -> Option<Vec<u8>> {
+    fn pack(
+        &mut self,
+        arcs: &[Arc],
+        local: &[u32],
+        limits: &Table<Limit>,
+        nodes: usize,
+    ) -> Option<Vec<u8>> {
+        // Dense shortcut matrices tend to have similar distances from
+        // adjacent boundary sources. Encode changes in the distance to
+        // each target, then differences between consecutive changes in
+        // a row. This predictor needs just one u32 per local node.
+        let delta = arcs.len() >= 256 && nodes <= MAX_PREDICTORS;
+        let mut prior = vec![0u32; if delta { nodes } else { 0 }];
         let mut raw = Vec::new();
         // The solver emits rows in ascending boundary order. Compress
         // target deltas and omit empty dimension/flag payloads.
@@ -202,6 +258,7 @@ impl PartitionCache {
             raw.v(local[row[0].from as usize]);
             raw.v(row.len());
             let mut prev = 0;
+            let mut last_delta = 0i64;
             for arc in row {
                 let target = local[arc.to as usize];
                 raw.v(target.checked_sub(prev)?);
@@ -209,7 +266,17 @@ impl PartitionCache {
                 let metadata = u16::from(arc.flags) * 2 + u16::from(arc.limit != 0);
                 // The low bit marks optional metadata. If a future solver
                 // emits a weight wider than 31 bits, skip caching the cell.
-                raw.v(arc.weight.checked_mul(2)? | u32::from(metadata != 0));
+                let absolute = arc.weight.checked_mul(2)?;
+                let code = if delta {
+                    let old = std::mem::replace(&mut prior[target as usize], arc.weight);
+                    let change = i64::from(arc.weight) - i64::from(old);
+                    let residual = change - last_delta;
+                    last_delta = change;
+                    (((residual << 1) ^ (residual >> 63)) as u64) << 1
+                } else {
+                    u64::from(absolute)
+                };
+                raw.v(code | u64::from(metadata != 0));
                 if metadata != 0 {
                     raw.v(metadata)
                 }
@@ -224,7 +291,8 @@ impl PartitionCache {
             }
         }
         let mut bytes = vec![0; 4 + self.encoder.gzip_compress_bound(raw.len())];
-        bytes[..4].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+        let header = raw.len() as u32 | if delta { DELTA_WEIGHTS } else { 0 };
+        bytes[..4].copy_from_slice(&header.to_le_bytes());
         let n = self.encoder.gzip_compress(&raw, &mut bytes[4..]).ok()?;
         bytes.truncate(n + 4);
         Some(bytes)
@@ -236,7 +304,14 @@ impl PartitionCache {
         cell: &Cell,
         limits: &mut Table<Limit>,
     ) -> Result<Vec<Arc>> {
-        let len = u32::from_le_bytes(data[..4].try_into()?) as usize;
+        let header = u32::from_le_bytes(data[..4].try_into()?);
+        let delta = header & DELTA_WEIGHTS != 0;
+        let len = (header & !DELTA_WEIGHTS) as usize;
+        ensure!(
+            !delta || cell.globals.len() <= MAX_PREDICTORS,
+            "Oversize prediction table"
+        );
+        let mut prior = vec![0u32; if delta { cell.globals.len() } else { 0 }];
         ensure!(len <= MAX_CELL_BYTES, "Oversize shortcut cache entry");
         let mut buf = vec![0; len.max(1)];
         let size = decoder
@@ -254,12 +329,27 @@ impl PartitionCache {
                 "Invalid shortcut count"
             );
             let mut to = 0usize;
+            let mut last_delta = 0i64;
             for _ in 0..count {
                 to = to
                     .checked_add(usize::try_from(raw.v()?)?)
                     .context("Invalid shortcut target")?;
-                let code = u32::try_from(raw.v()?)?;
-                let weight = code >> 1;
+                let code = raw.v()?;
+                let weight = if delta {
+                    let residual = (code >> 2) as i64 ^ -(((code >> 1) & 1) as i64);
+                    last_delta = last_delta
+                        .checked_add(residual)
+                        .context("Invalid weight change")?;
+                    let prior = prior.get_mut(to).context("Invalid shortcut target")?;
+                    *prior = u32::try_from(
+                        i64::from(*prior)
+                            .checked_add(last_delta)
+                            .context("Invalid weight")?,
+                    )?;
+                    *prior
+                } else {
+                    u32::try_from(code)? >> 1
+                };
                 let flags = if code & 1 != 0 { raw.v()? } else { 0 };
                 ensure!(from != to && weight > 0, "Invalid shortcut");
                 if flags & 1 != 0 {
@@ -307,7 +397,7 @@ impl PartitionCache {
         }
         self.stats.rebuilt += 1;
         let arcs = cell.contract(limits)?;
-        if let Some(bytes) = self.pack(&arcs, local, limits) {
+        if let Some(bytes) = self.pack(&arcs, local, limits, cell.globals.len()) {
             self.next.insert(key, cell, &bytes, self.budget);
         }
         Ok(arcs)
@@ -565,13 +655,15 @@ mod tests {
         cell.arcs[0].weight = u32::MAX / 2;
         let local = [0, 1, 2];
         let bytes = cache
-            .pack(&cell.arcs, &local, &limits)
+            .pack(&cell.arcs, &local, &limits, cell.globals.len())
             .expect("largest 31-bit weight");
         let decoded =
             PartitionCache::unpack(&mut cache.decoder, &bytes, &cell, &mut Table::default())?;
         assert_eq!(decoded[0].weight, u32::MAX / 2);
         cell.arcs[0].weight += 1;
-        assert!(cache.pack(&cell.arcs, &local, &limits).is_none());
+        assert!(cache
+            .pack(&cell.arcs, &local, &limits, cell.globals.len())
+            .is_none());
         Ok(())
     }
 
@@ -590,6 +682,92 @@ mod tests {
         assert!(stats.bytes > 0 && stats.bytes <= 300);
         let cached = Previous::load(&tmp.path().join("road-shortcuts-foot.cache"), 300)?;
         assert!(!cached.index.is_empty() && cached.index.len() < 100);
+        Ok(())
+    }
+
+    #[test]
+    fn new_cross_cell_road_reuses_other_partitions_and_matches_clean_output() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let config = json!({"leafNodes":80,"fanout":2,"topMaxCells":2,"shards":2});
+        let build = |name: &str, edit: bool, cached: bool| -> Result<PartitionStats> {
+            let mut g = graph(20, true);
+            if edit {
+                g.nodes.push([1234, 0]);
+                link(&mut g, 12, 1024, 20, 0);
+                link(&mut g, 1024, 770, 20, 1);
+            }
+            let mut cache = cached.then(|| PartitionCache::open(root, "car", 1_000_000));
+            encode::write(
+                &root.join(name),
+                g,
+                "car",
+                &config,
+                1_000_000,
+                cache.as_mut(),
+            )?;
+            Ok(cache.map(PartitionCache::finish).unwrap_or_default())
+        };
+        build("seed", false, true)?;
+        let stats = build("warm", true, true)?;
+        assert!(stats.rebuilt > 0 && stats.reused > 0, "{stats:?}");
+        if option_env!("RF_ROADS_GZIP_CODEC").is_some() {
+            assert!(stats.gzip_reused > 0, "{stats:?}");
+        }
+        build("clean", true, false)?;
+        let seed = files(&root.join("seed/shards"))?;
+        let warm = files(&root.join("warm/shards"))?;
+        assert!(warm
+            .iter()
+            .any(|(path, bytes)| seed.get(path) == Some(bytes)));
+        assert!(warm.keys().any(|path| !seed.contains_key(path)));
+        assert!(files(&root.join("warm"))? == files(&root.join("clean"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_distances_round_trip_large_signed_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = PartitionCache::open(tmp.path(), "car", 512);
+        let mut cell = three_nodes(0, 0);
+        cell.globals = (0..20).collect();
+        cell.border = cell.globals.clone();
+        let mut arcs = Vec::new();
+        let mut limits = Table::default();
+        let limit = limits.id([320, 0, 0, 0]);
+        for from in 0..20 {
+            for to in 0..20 {
+                if from != to {
+                    arcs.push(Arc {
+                        from,
+                        to,
+                        weight: if (from + to) % 2 == 0 {
+                            1
+                        } else {
+                            u32::MAX / 2
+                        },
+                        flags: 4,
+                        limit,
+                        shortcut: true,
+                    });
+                }
+            }
+        }
+        let bytes = cache.pack(&arcs, &cell.globals, &limits, 20).unwrap();
+        assert_ne!(
+            u32::from_le_bytes(bytes[..4].try_into()?) & DELTA_WEIGHTS,
+            0
+        );
+        let decoded = PartitionCache::unpack(&mut cache.decoder, &bytes, &cell, &mut limits)?;
+        assert_eq!(decoded.len(), arcs.len());
+        for (a, b) in arcs.iter().zip(decoded) {
+            assert_eq!(
+                (a.from, a.to, a.weight, a.flags, a.limit),
+                (b.from, b.to, b.weight, b.flags, b.limit)
+            );
+        }
+        arcs[0].weight = u32::MAX;
+        assert!(cache.pack(&arcs, &cell.globals, &limits, 20).is_none());
         Ok(())
     }
 }

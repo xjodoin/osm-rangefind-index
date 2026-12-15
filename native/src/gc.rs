@@ -132,6 +132,9 @@ fn generation_path(base: &str, generation: &Value) -> Result<String> {
             && (generation["manifest"].is_null() || generation["manifest"].is_string()),
         "Malformed generation reference"
     );
+    if let Some(path) = crate::pipeline::shared::pinned(base, generation)? {
+        return Ok(path);
+    }
     let dir = generation["path"].as_str().unwrap_or("");
     let name = safe(generation["manifest"].as_str().unwrap_or(ROOT))?;
     if dir.is_empty() {
@@ -303,6 +306,25 @@ fn search(
                 "Incomplete lazy manifest {lazy}"
             );
             protected.visit(parent(&lazy), "", &extra)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn assert_reachable(store: &Store, root: &str, shards: &[&str]) -> Result<()> {
+    let mut protected = Protected::default();
+    search(
+        store,
+        &Inventory::default(),
+        &format!("{root}/{ROOT}"),
+        false,
+        &mut protected,
+    )?;
+    for prefix in shards {
+        for file in store.inventory(prefix)?.keys().filter(|k| immutable(k)) {
+            let key = format!("{prefix}/{file}");
+            ensure!(protected.contains(&key), "unprotected live pack {key}");
         }
     }
     Ok(())
@@ -778,6 +800,10 @@ fn run_at(
         for (k, row) in db["regions"].as_object().into_iter().flatten() {
             if row["stagedFingerprint"].is_string() && crate::valid_id(k) {
                 refs.dirs.insert(format!("shards/{k}"));
+                if k == "united-kingdom" {
+                    // The pinned base can outlive the current GB generation.
+                    refs.dirs.insert(crate::pipeline::shared::OWNER.into());
+                }
             }
         }
     }

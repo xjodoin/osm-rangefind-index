@@ -389,7 +389,21 @@ pub fn update(
     output: &Path,
     config: &Value,
 ) -> Result<Value> {
-    let fallback = || build(fresh, output, config);
+    match try_update(previous, old_corpus, fresh, output, config)? {
+        Some(m) => Ok(m),
+        None => build(fresh, output, config),
+    }
+}
+
+/// Return None without a full build when the base or diff is unsuitable.
+/// Optional cross-region compaction can then retain the verified checkpoint.
+pub fn try_update(
+    previous: &Path,
+    old_corpus: &Path,
+    fresh: &Path,
+    output: &Path,
+    config: &Value,
+) -> Result<Option<Value>> {
     let base = previous.join("_build");
     if !old_corpus.is_file()
         || !previous.join("manifest.min.json").is_file()
@@ -402,7 +416,7 @@ pub fn update(
         .iter()
         .all(|name| base.join(name).is_file())
     {
-        return fallback();
+        return Ok(None);
     }
     let root = read(&previous.join("manifest.min.json"))?;
     let mut gens = root["generations"]
@@ -413,7 +427,7 @@ pub fn update(
     if gens.len() as u64 >= cap
         || !base_ready(previous, &root, &gens, config["remoteBase"] == true, config)?
     {
-        return fallback();
+        return Ok(None);
     }
     fs::create_dir_all(output)?;
     ensure!(
@@ -431,7 +445,7 @@ pub fn update(
     let total = root["total"].as_u64().context("missing total")? as usize;
     let Some(diff) = changes(previous, old_corpus, fresh, total, work)? else {
         drop(tmp);
-        return fallback();
+        return Ok(None);
     };
     let removed: usize = gens
         .iter()
@@ -452,7 +466,7 @@ pub fn update(
             && !tombstone(previous, &mut gens, &diff.replaced, &diff.added)?)
     {
         drop(tmp);
-        return fallback();
+        return Ok(None);
     }
     let sidecars = output.join("_build");
     fs::create_dir(&sidecars)?;
@@ -558,7 +572,7 @@ pub fn update(
         output.join("manifest.min.json"),
         serde_json::to_vec(&manifest)?,
     )?;
-    Ok(manifest)
+    Ok(Some(manifest))
 }
 
 /// Migrate an unpromoted single-generation checkpoint. Link the untouched
