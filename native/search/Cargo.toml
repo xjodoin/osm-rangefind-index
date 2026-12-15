@@ -14,5 +14,5 @@ sha2 = "0.10"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 lz4_flex = "0.12"
-rangefind = {git = "https://github.com/xjodoin/rangefind", rev="524ee463d2cf195159f946329f134fba258884ff",default-features = false, features=["analysis", "authority"]}
+rangefind = {git = "https://github.com/xjodoin/rangefind", rev="4440eadc02f37b87fe3e8d7df1712101c8dc5edd",default-features = false, features=["analysis", "authority"]}
 tempfile = "3"

@@ -103,11 +103,19 @@ pub fn grouped(config: &Value) -> bool {
 
 /// A generation must use the requested display layout. Directory presence
 /// alone is insufficient after an interrupted local prune.
-pub(crate) fn reusable(dir: &Path, docs: &Value, grouped: bool, remote: bool) -> bool {
+pub(crate) fn reusable(dir: &Path, docs: &Value, config: &Value, remote: bool) -> bool {
+    let grouped = grouped(config);
     let (folder, pointers) = if grouped {
         let pages = &docs["pages"];
+        // Upgrades can still read old generations. On rollback every
+        // generation must be readable without the numeric extension.
+        if let Some(marker) = pages.get("numeric_deltas") {
+            if marker != NUMERIC_DELTAS || !mixed(config) || config["numericDocDeltas"] != true {
+                return false;
+            }
+        }
         if !docs["pointers"].is_null()
-            || !supported(&pages["page_size"])
+            || !(supported(&pages["page_size"]) || pages["page_size"] == 24)
             || pages["encoding"] != "rfdocpagecols-v1"
         {
             return false;
@@ -150,14 +158,72 @@ fn pointers_available(dir: &Path, folder: &str, pointers: &Value, remote: bool) 
 // Each contiguous segment advertises a single page size. Keep only
 // the first sixteen groups of eight encoded rows and probe their compressed
 // lengths, preserving column boundaries. This needs no second corpus scan.
-type Columns8 = Vec<Vec<u8>>;
+type Columns8 = Vec<Column>;
+const NUMERIC_DELTAS: &str = "zigzag-i32-e7-v1";
+
+// Keep numeric offsets until the page size is known. Predictors always
+// start at zero for each column of a physical page, even when the chosen
+// page joins several sample groups.
+#[derive(Clone, Default)]
+struct Column {
+    bytes: Vec<u8>,
+    numbers: Vec<usize>,
+    coordinate: bool,
+}
+impl Column {
+    fn add(&mut self, value: &Value, field: &str, deltas: bool) -> Result<()> {
+        if deltas && value.is_number() {
+            self.numbers.push(self.bytes.len());
+            self.coordinate = matches!(field, "lat" | "lon");
+        }
+        crate::capsules::value(&mut self.bytes, value)
+    }
+    fn write(&self, out: &mut Vec<u8>, previous: &mut i32) {
+        let mut pos = 0;
+        let scale = if self.coordinate { 1e7 } else { 1. };
+        for &offset in &self.numbers {
+            let end = offset + 9;
+            debug_assert_eq!(self.bytes[offset], 3);
+            let value = f64::from_le_bytes(self.bytes[offset + 1..end].try_into().unwrap());
+            let scaled = (value * scale).round() as i32;
+            // Escape to the original f64 when precision, signed zero or
+            // an i32 subtraction would be lost. Escapes never advance state.
+            if (scaled as f64 / scale).to_bits() != value.to_bits() {
+                continue;
+            }
+            let Some(change) = scaled.checked_sub(*previous) else {
+                continue;
+            };
+            out.extend_from_slice(&self.bytes[pos..offset]);
+            out.push(7);
+            out.zig(change);
+            *previous = scaled;
+            pos = end;
+        }
+        out.extend_from_slice(&self.bytes[pos..]);
+    }
+    fn prepend(&mut self, prefix: &Self) {
+        self.bytes.splice(..0, prefix.bytes.iter().copied());
+        for pos in &mut self.numbers {
+            *pos += prefix.bytes.len();
+        }
+        self.numbers.splice(..0, prefix.numbers.iter().copied());
+        self.coordinate |= prefix.coordinate;
+    }
+}
 const MIN_PAGE: usize = 8;
 const SAMPLE_GROUPS: usize = 16;
+// 96 rows divide evenly into 8, 16, 24 and 32-row trial pages.
+const CIVIC_GROUPS: usize = 12;
 const SAMPLE_BYTES: usize = 256 * 1024;
 struct Sample {
     groups: Vec<Columns8>,
     bytes: usize,
-    mostly_civic: bool,
+    mode: SampleMode,
+}
+enum SampleMode {
+    General { mostly_civic: bool },
+    CivicTail,
 }
 impl Sample {
     fn new(config: &Value) -> Self {
@@ -168,18 +234,41 @@ impl Sample {
         Self {
             groups: Vec::new(),
             bytes: 0,
-            mostly_civic,
+            mode: SampleMode::General { mostly_civic },
+        }
+    }
+
+    fn civic() -> Self {
+        Self {
+            groups: Vec::new(),
+            bytes: 0,
+            mode: SampleMode::CivicTail,
+        }
+    }
+
+    fn target(&self) -> usize {
+        if matches!(self.mode, SampleMode::CivicTail) {
+            CIVIC_GROUPS
+        } else {
+            SAMPLE_GROUPS
         }
     }
 
     fn page(groups: &[Columns8]) -> Vec<u8> {
         let fields = groups[0].len();
-        let mut raw = Vec::with_capacity(16 + groups.iter().flatten().map(Vec::len).sum::<usize>());
+        let mut raw = Vec::with_capacity(
+            16 + groups
+                .iter()
+                .flatten()
+                .map(|col| col.bytes.len())
+                .sum::<usize>(),
+        );
         raw.extend_from_slice(b"RFPC");
         raw.seq(&[1, groups.len() * MIN_PAGE, fields]);
         for field in 0..fields {
+            let mut previous = 0;
             for group in groups {
-                raw.extend_from_slice(&group[field]);
+                group[field].write(&mut raw, &mut previous);
             }
         }
         raw
@@ -193,11 +282,28 @@ impl Sample {
             total += len;
             peak = peak.max(len);
         }
-        (total.div_ceil(SAMPLE_GROUPS * MIN_PAGE / size), peak)
+        (total.div_ceil(self.groups.len() * MIN_PAGE / size), peak)
     }
 
     fn size(&self) -> usize {
-        if self.groups.len() < SAMPLE_GROUPS || self.bytes > SAMPLE_BYTES {
+        if self.bytes > SAMPLE_BYTES {
+            return MIN_PAGE;
+        }
+        if matches!(self.mode, SampleMode::CivicTail) {
+            // Balance pointer and dictionary overhead against cold random reads.
+            // For a short tail only probe sizes with at least one complete page.
+            if self.groups.len() < 4 {
+                return TAIL_SIZE;
+            }
+            return [32, 24, 16]
+                .into_iter()
+                .find(|&size| {
+                    let (mean, peak) = self.costs(size);
+                    mean <= 1792 && peak <= 2304
+                })
+                .unwrap_or(MIN_PAGE);
+        }
+        if self.groups.len() < SAMPLE_GROUPS {
             return MIN_PAGE;
         }
         // A random hit fetches a whole member. Keep typical 16-row reads
@@ -209,7 +315,11 @@ impl Sample {
         let (mean, peak) = self.costs(32);
         // A 75% civic tail averaging 1.5 KiB per page leaves up to
         // 3.5 KiB for the remaining quarter at a 2 KiB overall target.
-        if (mean <= 1792 && peak <= 3072) || (self.mostly_civic && mean <= 3584 && peak <= 5120) {
+        if (mean <= 1792 && peak <= 3072)
+            || (matches!(self.mode, SampleMode::General { mostly_civic: true })
+                && mean <= 3584
+                && peak <= 5120)
+        {
             32
         } else {
             16
@@ -231,7 +341,8 @@ struct Pages {
     sample: Option<Sample>,
     size: usize,
     fields: Vec<&'static str>,
-    columns: Vec<Vec<u8>>,
+    columns: Vec<Column>,
+    deltas: bool,
     count: usize,
     pool: Pool,
 }
@@ -262,14 +373,21 @@ impl Pages {
         let civic = has_boundary && config["osmDocs"] == 0;
         Ok(Self {
             prefix: None,
-            cap: if has_boundary { 16 } else { 32 },
-            sample: (adaptive(config) && !extras && !civic).then(|| Sample::new(config)),
+            cap: if has_boundary && !civic { 16 } else { 32 },
+            sample: (adaptive(config) && !extras).then(|| {
+                if civic {
+                    Sample::civic()
+                } else {
+                    Sample::new(config)
+                }
+            }),
             size: if civic || extras {
                 TAIL_SIZE
             } else {
                 config["docPageSize"].as_u64().unwrap() as usize
             },
-            columns: vec![vec![]; fields.len()],
+            columns: vec![Column::default(); fields.len()],
+            deltas: split && !extras && config["numericDocDeltas"] == true,
             fields,
             count: 0,
             pool: Pool::new(if extras { 1 } else { workers })?,
@@ -278,21 +396,25 @@ impl Pages {
     fn add(&mut self, row: &Value, extra: Option<u32>) -> Result<Option<Batch>> {
         for (column, &field) in self.columns.iter_mut().zip(&self.fields) {
             if field == EXTRA_ORDINAL {
-                crate::capsules::value(column, &Value::from(extra))?;
+                column.add(&Value::from(extra), field, self.deltas)?;
             } else {
-                crate::capsules::value(column, &row[field])?;
+                column.add(&row[field], field, self.deltas)?;
             }
         }
         self.count += 1;
         if let Some(sample) = &mut self.sample {
             if self.count == MIN_PAGE {
-                sample.bytes += self.columns.iter().map(Vec::len).sum::<usize>();
+                sample.bytes += self
+                    .columns
+                    .iter()
+                    .map(|col| col.bytes.len())
+                    .sum::<usize>();
                 sample.groups.push(std::mem::replace(
                     &mut self.columns,
-                    vec![vec![]; self.fields.len()],
+                    vec![Column::default(); self.fields.len()],
                 ));
                 self.count = 0;
-                if sample.groups.len() == SAMPLE_GROUPS || sample.bytes > SAMPLE_BYTES {
+                if sample.groups.len() == sample.target() || sample.bytes > SAMPLE_BYTES {
                     return self.resolve();
                 }
             }
@@ -310,7 +432,16 @@ impl Pages {
         };
         self.size = sample.size().min(self.cap);
         let mut ready = Vec::new();
-        for group in sample.groups.chunks(self.size / MIN_PAGE) {
+        let groups = sample.groups.chunks_exact(self.size / MIN_PAGE);
+        // At EOF a short sample may have complete groups followed by a
+        // partial group. They share the same final page and pointer.
+        for group in groups.remainder().iter().rev() {
+            for (column, prefix) in self.columns.iter_mut().zip(group) {
+                column.prepend(prefix);
+            }
+            self.count += MIN_PAGE;
+        }
+        for group in groups {
             if let Some(batch) = self.pool.push(Sample::page(group))? {
                 ready.extend(batch);
             }
@@ -321,11 +452,19 @@ impl Pages {
         if self.count == 0 {
             return Ok(None);
         }
-        let mut bytes = Vec::with_capacity(16 + self.columns.iter().map(Vec::len).sum::<usize>());
+        let mut bytes = Vec::with_capacity(
+            16 + self
+                .columns
+                .iter()
+                .map(|col| col.bytes.len())
+                .sum::<usize>(),
+        );
         bytes.extend_from_slice(b"RFPC");
         bytes.seq(&[1, self.count, self.fields.len()]);
         for col in &mut self.columns {
-            bytes.append(col);
+            col.write(&mut bytes, &mut 0);
+            col.numbers.clear();
+            col.bytes.clear();
         }
         self.count = 0;
         self.pool.push(bytes)
@@ -449,7 +588,8 @@ impl Store {
             self.store_pages(batch)?;
         }
         pages.prefix = Some((index, pages.size));
-        pages.size = TAIL_SIZE;
+        pages.cap = TAIL_SIZE;
+        pages.sample = Some(Sample::civic());
         self.pages = Some(pages);
         Ok(())
     }
@@ -492,9 +632,10 @@ impl Store {
                 self.store_pages(batch)?;
             }
         }
+        let deltas = pages.as_ref().is_some_and(|p| p.deltas);
         let prefix = pages.as_ref().and_then(|p| p.prefix);
-        let page_size =
-            prefix.map_or_else(|| pages.as_ref().map_or(1, |p| p.size), |(_, size)| size);
+        let tail_size = pages.as_ref().map_or(1, |p| p.size);
+        let page_size = prefix.map_or(tail_size, |(_, size)| size);
         let (fields, total, magic, folder, format, order) = if let Some(mut pages) = pages {
             if let Some(batch) = pages.flush()? {
                 self.store_pages(batch)?;
@@ -505,7 +646,7 @@ impl Store {
             (
                 Some(pages.fields),
                 if let Some((boundary, size)) = prefix {
-                    boundary.div_ceil(size as u32) + (total - boundary).div_ceil(TAIL_SIZE as u32)
+                    boundary.div_ceil(size as u32) + (total - boundary).div_ceil(tail_size as u32)
                 } else {
                     total.div_ceil(page_size as u32)
                 },
@@ -586,10 +727,13 @@ impl Store {
                 "storage":"range-pack-v1","format":"rfdocpage-v1","encoding":"rfdocpagecols-v1","compression":"gzip-member",
                 "fields":fields,"page_size":page_size,"max_overfetch_docs":16,"pointers":pointers,"packs":table.len()
             });
+            if deltas {
+                docs["pages"]["numeric_deltas"] = json!(NUMERIC_DELTAS);
+            }
             if let Some((start, size)) = prefix {
                 docs["pages"]["segments"] = json!([
                     {"start":0,"page_start":0,"page_size":size},
-                    {"start":start,"page_start":start.div_ceil(size as u32),"page_size":TAIL_SIZE}
+                    {"start":start,"page_start":start.div_ceil(size as u32),"page_size":tail_size}
                 ]);
             }
         } else {
@@ -902,6 +1046,67 @@ impl Columns {
             }
         }
         manifest["facet_dictionaries"] = json!({"format":"rffacets-v1","fields":fields,"directory":dict.finish()?,"packs":"facets/packs/"});
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_wire_preserves_escapes_and_prediction() -> Result<()> {
+        // A short final page can have a group followed by a partial group.
+        let mut prefix = Column::default();
+        let mut tail = Column::default();
+        for value in [1e-7, -1e-7, -0.0, 1e-8] {
+            prefix.add(&json!(value), "lat", true)?;
+        }
+        tail.add(&Value::Null, "lat", true)?;
+        tail.add(&json!(0.0), "lat", true)?;
+        tail.prepend(&prefix);
+        let mut out = Vec::new();
+        tail.write(&mut out, &mut 0);
+        let mut expected = vec![7, 2, 7, 3, 3];
+        expected.extend((-0.0_f64).to_le_bytes());
+        expected.push(3);
+        expected.extend(1e-8_f64.to_le_bytes());
+        expected.extend([0, 7, 2]);
+        assert_eq!(out, expected);
+
+        let mut col = Column::default();
+        for value in [i32::MIN, i32::MAX, i32::MIN + 1] {
+            col.add(&json!(value), "population", true)?;
+        }
+        let mut out = Vec::new();
+        col.write(&mut out, &mut 0);
+        let mut expected = vec![7, 255, 255, 255, 255, 15, 3];
+        expected.extend((i32::MAX as f64).to_le_bytes());
+        expected.extend([7, 2]);
+        assert_eq!(out, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn civic_guard_uses_compressed_bytes() -> Result<()> {
+        for (length, expected) in [(5, 32), (70, 24), (100, 16), (200, 8)] {
+            let mut sample = Sample::civic();
+            let mut seed = 1_u32;
+            for _ in 0..CIVIC_GROUPS {
+                let mut col = Column::default();
+                for _ in 0..MIN_PAGE {
+                    let text: String = (0..length)
+                        .map(|_| {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            char::from(32 + ((seed >> 24) % 94) as u8)
+                        })
+                        .collect();
+                    col.add(&json!(text), "address", true)?;
+                }
+                sample.groups.push(vec![col]);
+            }
+            assert_eq!(sample.size(), expected, "length {length}");
+        }
         Ok(())
     }
 }

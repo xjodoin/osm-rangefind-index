@@ -1,16 +1,21 @@
-//! Bounded PBF scans. Only way anchors, selected geometry, municipal boundaries
-//! and interpolation tags survive a pass. Documents stream straight to gzip.
+//! Discover relations, searchable way references and block offsets in one
+//! scan. Revisit boundary candidates for complete rings, then node blocks
+//! for coordinates and locality. Finally replay document candidates in
+//! source order and stream directly to gzip. Offsets never leave this run.
+mod blocks;
+#[cfg(test)]
+mod tests;
 use crate::{
     documents::{self, Tags},
     geometry::{self, Locality, Point, Relation},
 };
 use anyhow::{ensure, Context, Result};
 use flate2::{write::GzEncoder, Compression};
-use osmpbf::{BlobDecode, BlobReader, RelMemberType};
+use osmpbf::RelMemberType;
 use roaring::RoaringTreemap;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     fs::File,
     io::{BufWriter, Write},
     path::Path,
@@ -54,10 +59,15 @@ macro_rules! nodes {
  }
 }
 pub fn extract(pbf: &Path, out: &Path) -> Result<u64> {
+    extract_with_limit(pbf, out, blocks::MAX_ENTRIES)
+}
+
+fn extract_with_limit(pbf: &Path, out: &Path, limit: usize) -> Result<u64> {
     let original = pbf.metadata()?;
+    let mut blocks = blocks::Blocks::open(pbf, limit)?;
     let mut relations = Vec::new();
     let mut local = Locality::default();
-    let mut boundary = HashSet::new();
+    let mut boundary = BTreeSet::new();
     let mut ways = HashMap::new();
     let mut used = RoaringTreemap::new();
     let mut interpolation = RoaringTreemap::new();
@@ -69,11 +79,12 @@ pub fn extract(pbf: &Path, out: &Path) -> Result<u64> {
         Compression::fast(),
     );
     for pass in 1..=4 {
-        for blob in BlobReader::from_path(pbf)? {
-            crate::running()?;
-            let BlobDecode::OsmData(block) = blob?.decode()? else {
-                continue;
-            };
+        let keep = |contents: &blocks::Contents| match pass {
+            2 => contents.boundary(&boundary),
+            3 => contents.nodes,
+            _ => contents.documents,
+        };
+        blocks.scan(pass == 1, keep, |block, contents| {
             for group in block.groups() {
                 match pass {
                     1 => {
@@ -102,7 +113,6 @@ pub fn extract(pbf: &Path, out: &Path) -> Result<u64> {
                             for m in rel.members() {
                                 match (&m.member_type, m.role()?) {
                                     (RelMemberType::Way, "outer" | "inner" | "") => {
-                                        boundary.insert(m.member_id);
                                         r.members.push(m.member_id);
                                     }
                                     (RelMemberType::Node, "admin_centre" | "label") => {
@@ -115,20 +125,23 @@ pub fn extract(pbf: &Path, out: &Path) -> Result<u64> {
                                 relations.push(r);
                             }
                         }
-                    }
-                    2 => {
+                        // Searchable ways need at least an anchor regardless
+                        // of whether later relations also use their full geometry.
+                        contents.nodes |=
+                            group.dense_nodes().next().is_some() || group.nodes().next().is_some();
                         for way in group.ways() {
-                            let is_boundary = boundary.contains(&way.id());
-                            if !is_boundary && !way.tags().any(potential) {
+                            contents.way(way.id());
+                            if !way.tags().any(potential) {
                                 continue;
                             }
                             let t = tags(way.tags());
-                            if !is_boundary && !documents::searchable(&t) {
+                            if !documents::searchable(&t) {
                                 continue;
                             }
+                            contents.documents = true;
                             let refs = way.refs().collect::<Vec<_>>();
                             let range = t.contains_key("addr:interpolation");
-                            if is_boundary || range || documents::retain_geometry(&t, &refs) {
+                            if range || documents::retain_geometry(&t, &refs) {
                                 for &id in &refs {
                                     used.insert(id as u64);
                                     if range {
@@ -138,7 +151,13 @@ pub fn extract(pbf: &Path, out: &Path) -> Result<u64> {
                             } else if let Some(id) = refs.first() {
                                 used.insert(*id as u64);
                             }
-                            if is_boundary {
+                        }
+                    }
+                    2 => {
+                        for way in group.ways() {
+                            if boundary.contains(&way.id()) {
+                                let refs = way.refs().collect::<Vec<_>>();
+                                used.extend(refs.iter().map(|&id| id as u64));
                                 ways.insert(way.id(), refs);
                             }
                         }
@@ -158,6 +177,8 @@ pub fn extract(pbf: &Path, out: &Path) -> Result<u64> {
                                 }
                             }
                             if let Some(r) = n.tags().find_map(|(k, v)| {
+                                // Even an alias-only node may yield a document.
+                                contents.documents = true;
                                 if k == "place" {
                                     geometry::radius(v)
                                 } else {
@@ -241,6 +262,13 @@ pub fn extract(pbf: &Path, out: &Path) -> Result<u64> {
                     }
                 }
             }
+            Ok(())
+        })?;
+        if pass == 1 {
+            boundary.extend(relations.iter().flat_map(|r| r.members.iter().copied()));
+        }
+        if pass == 2 {
+            boundary.clear();
         }
         if pass == 3 {
             coords.records.sort_unstable_by_key(|p| p.0);
@@ -251,6 +279,15 @@ pub fn extract(pbf: &Path, out: &Path) -> Result<u64> {
         }
     }
     let now = pbf.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            (original.dev(), original.ino()) == (now.dev(), now.ino()),
+            "PBF replaced while reading {}",
+            pbf.display()
+        );
+    }
     ensure!(
         now.modified()? == original.modified()? && now.len() == original.len(),
         "PBF changed while reading {}",

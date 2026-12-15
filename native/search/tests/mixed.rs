@@ -145,3 +145,52 @@ fn spatial_capsules_keep_the_original_dense_layout() -> Result<()> {
     assert!(!output.join("docs/extra-packs").exists());
     Ok(())
 }
+
+#[test]
+fn numeric_marker_only_on_opted_in_mixed_primary_pages() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let input = tmp.path().join("input");
+    let mut file = File::create(&input)?;
+    for i in 0..171 {
+        writeln!(
+            file,
+            "{}",
+            json!({"id":format!("row/{i}"),"name":"Somewhere","lat":45.1234567,
+            "lon":-75.7654321,"population":i,"details":{"brand":"Demo"}})
+        )?;
+    }
+    drop(file);
+    for (name, mixed, deltas) in [
+        ("legacy", false, true),
+        ("plain", true, false),
+        ("numeric", true, true),
+    ] {
+        let m = rf_search::build(
+            &input,
+            &tmp.path().join(name),
+            &json!({
+                "docPageSize":8,"adaptiveDocPages":true,"mixedDocPages":mixed,
+                "numericDocDeltas":deltas,"osmDocs":102
+            }),
+        )?;
+        let docs = &m["docs"];
+        assert_eq!(
+            docs["pages"]["numeric_deltas"].as_str(),
+            (mixed && deltas).then_some("zigzag-i32-e7-v1")
+        );
+        assert!(docs["extras"]["numeric_deltas"].is_null());
+        if mixed {
+            assert_eq!(docs["pages"]["pointers"]["count"], 16);
+        }
+    }
+    let rollback = rf_search::update(
+        &tmp.path().join("numeric"),
+        &input,
+        &input,
+        &tmp.path().join("rollback"),
+        &json!({"docPageSize":8,"adaptiveDocPages":true,"mixedDocPages":true,"osmDocs":102}),
+    )?;
+    assert!(rollback["docs"]["pages"]["numeric_deltas"].is_null());
+    assert!(rollback["docs"]["pages"]["pointers"].is_object());
+    Ok(())
+}

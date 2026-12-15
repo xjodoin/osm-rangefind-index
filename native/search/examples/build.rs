@@ -7,7 +7,9 @@ fn main() -> Result<()> {
     let input = PathBuf::from(args.next().context("missing corpus path")?);
     let output = PathBuf::from(args.next().context("missing output directory")?);
     let mut config = json!({"meta":{"region":"example"}});
-    if let Some(stats) = args.next() {
+    if let Some(stats) = env::var_os("RF_SCORING_STATS") {
+        config["scoringStats"] = json!(PathBuf::from(stats));
+    } else if let Some(stats) = args.next() {
         let path = PathBuf::from(stats);
         rf_search::stats(&[("example".into(), input.clone())], &path)?;
         config["scoringStats"] = json!(path.join("scoring-stats.json"));
@@ -26,6 +28,9 @@ fn main() -> Result<()> {
     }
     if let Ok(mode) = env::var("RF_MIXED_DOC_PAGES") {
         config["mixedDocPages"] = json!(mode.parse::<bool>()?);
+    }
+    if let Ok(mode) = env::var("RF_NUMERIC_DOC_DELTAS") {
+        config["numericDocDeltas"] = json!(mode.parse::<bool>()?);
     }
     if let Ok(count) = env::var("RF_OSM_DOCS") {
         config["osmDocs"] = json!(count.parse::<u32>()?);

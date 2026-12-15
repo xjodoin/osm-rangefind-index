@@ -31,6 +31,7 @@ const requestedSize = Number(process.env.RF_DOC_PAGE_SIZE);
 const grouped = [8, 16, 32].includes(requestedSize);
 const adaptive = grouped && process.env.RF_ADAPTIVE_DOC_PAGES === "true";
 const mixed = adaptive && process.env.RF_MIXED_DOC_PAGES === "true";
+const numeric = mixed && process.env.RF_NUMERIC_DOC_DELTAS === "true";
 const work = mkdtempSync(join(tmpdir(), "rf-native-reader-"));
 try {
   const input = join(work, "places.gz");
@@ -76,7 +77,9 @@ try {
     } else {
       assert.equal(size, requestedSize);
     }
-    const count = mixed ? Math.ceil(1003 / size) + Math.ceil((docs.length - 1003) / 32) : Math.ceil(docs.length / size);
+    assert.equal(manifest.docs.pages.numeric_deltas, numeric ? "zigzag-i32-e7-v1" : undefined);
+    assert.equal(manifest.docs.extras?.numeric_deltas, undefined);
+    const count = mixed ? Math.ceil(1003 / size) + Math.ceil((docs.length - 1003) / manifest.docs.pages.segments[1].page_size) : Math.ceil(docs.length / size);
     assert.equal(manifest.docs.pages.pointers.count, count);
     assert.equal(manifest.docs.pointers, undefined);
   }
@@ -93,6 +96,8 @@ try {
     const complete = await client.hydrateRows(rows);
     for (const [i, index] of selected.entries()) {
       assert.equal(complete[i].id, docs[index].id);
+      assert.equal(complete[i].lat, docs[index].lat);
+      assert.equal(complete[i].lon, docs[index].lon);
       assert.equal(previews[i].id, docs[index].id);
       assert.equal(previews[i].geometry, undefined);
       assert.equal(previews[i].details, undefined);

@@ -1531,7 +1531,7 @@ dependencies = [
 [[package]]
 name = "rangefind"
 version = "0.6.2"
-source = "git+https://github.com/xjodoin/rangefind?rev=524ee463d2cf195159f946329f134fba258884ff#524ee463d2cf195159f946329f134fba258884ff"
+source = "git+https://github.com/xjodoin/rangefind?rev=4440eadc02f37b87fe3e8d7df1712101c8dc5edd#4440eadc02f37b87fe3e8d7df1712101c8dc5edd"
 dependencies = [
  "flate2",
  "serde_json",

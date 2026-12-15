@@ -71,3 +71,40 @@ storage used 256,449 and 2,489,471 bytes, down from 298,368 and 2,938,808
 for JSONL, with identical decoded rows. Retaining the three ordinal ID
 maps locally avoids 1,517,712 bytes of new uploads across the samples.
 Existing objects are unaffected.
+
+## Selective extraction and repeated queries
+
+Against `d13fde7`, local release extraction on the same input yielded
+byte-identical gzip outputs. Timings exclude one warm-up per executable
+and use the median of alternating paired runs.
+
+| Input | Documents | Pairs | Previous seconds | Selective seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Monaco | 4,361 | 5 | 0.092 | 0.082 |
+| Andorra | 13,469 | 7 | 0.334 | 0.284 |
+| Luxembourg | 344,414 | 3 | 6.251 | 5.298 |
+
+The extraction and search trials used different snapshots. See the
+[writer measurements](README.md) for numeric encoding, civic page sizes
+and incremental upload comparisons.
+
+Compare the original `524ee46` reader and mixed pages with `4440ead`
+and numeric pages. Six 20-hit searches per region returned identical
+ordered IDs. Each trial opened a fresh JS engine with a preloaded
+manifest, single-range requests and cached files in memory. Rotating
+the mode order, repeat each query 40 times after two warm-ups.
+For simulated latency, add 20 ms to each fetch and use four measured
+repetitions after two warm-ups. Concurrent fetches can overlap.
+
+| Preview | Mean bytes | Mean reads | Local median ms | Simulated median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Andorra | 145,227 → 138,897 | 27.50 → 27.17 | 2.80 → 2.87 | 190.50 → 192.42 |
+| Albania | 227,661 → 223,722 | 71.33 → 69.67 | 5.92 → 6.08 | 219.54 → 219.41 |
+
+Queries were Escaldes, Canillo, Andorra, hotel, Soldeu, restaurant and
+Tirana, Durres, Hotel, Berat, Shkoder, Vlore. The cold results show
+lower transfer with similar latency. Reusing the same engine matters
+for adjacent hits. In an Andorra test, a second preview request consumed
+1,088 instead of 17,389 bytes, and detail reads consumed 3,058 instead
+of 31,225. Five simultaneous selections used nine requests instead of
+twenty, increasing payload from 12,718 to 13,128 bytes.

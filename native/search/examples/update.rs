@@ -18,6 +18,9 @@ fn main() -> Result<()> {
     if let Ok(mode) = env::var("RF_MIXED_DOC_PAGES") {
         config["mixedDocPages"] = json!(mode.parse::<bool>()?);
     }
+    if let Ok(mode) = env::var("RF_NUMERIC_DOC_DELTAS") {
+        config["numericDocDeltas"] = json!(mode.parse::<bool>()?);
+    }
     if let Ok(count) = env::var("RF_OSM_DOCS") {
         config["osmDocs"] = json!(count.parse::<u32>()?);
     }

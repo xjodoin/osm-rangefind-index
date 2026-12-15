@@ -781,21 +781,13 @@ impl Job<'_> {
     }
 }
 impl Workers<'_, '_> {
-    fn build(&self, region: &Value, stats: &Path, stats_key: &str) -> Result<PathBuf> {
-        self.search(region, stats, stats_key, false)
-    }
-    fn search(
+    fn search_checkpoint(
         &self,
         region: &Value,
-        stats: &Path,
         stats_key: &str,
-        early: bool,
-    ) -> Result<PathBuf> {
-        let k = id(region);
-        let prefix = format!("shards/{k}");
-        let dest = self.root.join(&prefix);
-        recover(&dest)?;
-        let entry = self.lock().db["regions"][k].clone();
+        dest: &Path,
+        entry: &Value,
+    ) -> Result<(String, bool, bool)> {
         let identity = digest(&json!([
             "rf-native-search-v1",
             entry["corpusKey"],
@@ -817,9 +809,28 @@ impl Workers<'_, '_> {
             ]
             .iter()
             .all(|name| dest.join("_build").join(name).is_file());
+        let reused = complete && entry["builtFingerprint"] == identity;
+        Ok((identity, published, reused))
+    }
+    fn build(&self, region: &Value, stats: &Path, stats_key: &str) -> Result<PathBuf> {
+        self.search(region, stats, stats_key, false)
+    }
+    fn search(
+        &self,
+        region: &Value,
+        stats: &Path,
+        stats_key: &str,
+        early: bool,
+    ) -> Result<PathBuf> {
+        let k = id(region);
+        let prefix = format!("shards/{k}");
+        let dest = self.root.join(&prefix);
+        recover(&dest)?;
+        let entry = self.lock().db["regions"][k].clone();
+        let (identity, published, reused) =
+            self.search_checkpoint(region, stats_key, &dest, &entry)?;
         // A checkpoint proves what was uploaded at the time, not what still
         // exists. Check remote bases before carrying any packs into a delta.
-        let reused = complete && entry["builtFingerprint"] == identity;
         let mut missing = false;
         if let Some(store) = &self.store {
             let remote_base = entry["cleaned"] == true
@@ -873,6 +884,7 @@ impl Workers<'_, '_> {
             config["docPageSize"] = json!(8);
             config["adaptiveDocPages"] = json!(true);
             config["mixedDocPages"] = json!(true);
+            config["numericDocDeltas"] = json!(true);
             config["privateIdMap"] = json!(self.store.is_some());
             config["docs"] = entry["docs"].clone();
             config["osmDocs"] = entry["enrichment"]["osmDocs"].clone();
@@ -1827,6 +1839,7 @@ mod tests {
             if n == 0 {
                 let m = read(&shard.join("manifest.min.json"))?;
                 assert_eq!(m["local_id_map"], true);
+                assert_eq!(m["docs"]["pages"]["numeric_deltas"], "zigzag-i32-e7-v1");
                 assert!(m["id_map"].is_null());
                 assert!(shard.join("_build/suggest.rfsg.gz").is_file());
                 let proof = shard.join("_build/verified.json");

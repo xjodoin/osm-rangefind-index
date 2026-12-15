@@ -329,7 +329,7 @@ fn base_ready(
     root: &Value,
     gens: &[Value],
     remote: bool,
-    grouped: bool,
+    config: &Value,
 ) -> Result<bool> {
     if root["engine"] != "rangefind" || root["version"] != 1 || gens.is_empty() {
         return Ok(false);
@@ -369,7 +369,7 @@ fn base_ready(
         }
         // A pruned index may only be reused when the caller has verified
         // all immutable objects still exist in the target object store.
-        if !crate::docs::reusable(&child, &min["docs"], grouped, remote)
+        if !crate::docs::reusable(&child, &min["docs"], config, remote)
             || (!remote && !child.join("terms/packs").is_dir())
         {
             return Ok(false);
@@ -411,13 +411,7 @@ pub fn update(
         .unwrap_or_else(|| vec![generation(&root, 0)]);
     let cap = config["maxGenerations"].as_u64().unwrap_or(6).max(1);
     if gens.len() as u64 >= cap
-        || !base_ready(
-            previous,
-            &root,
-            &gens,
-            config["remoteBase"] == true,
-            crate::docs::grouped(config),
-        )?
+        || !base_ready(previous, &root, &gens, config["remoteBase"] == true, config)?
     {
         return fallback();
     }

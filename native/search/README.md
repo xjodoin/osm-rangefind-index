@@ -130,3 +130,77 @@ versus 235,791. These are cold local reader bytes after opening the manifest.
 Ten evenly spaced document lookups in Andorra read 7,390 bytes versus
 2,616 because each lookup decodes up to eight rows. Ten consecutive lookups
 read 1,203 bytes versus 2,369. Workload distribution affects transfer costs.
+
+## Mixed pages and lossless numeric deltas
+
+Enable `adaptiveDocPages` and `mixedDocPages` with `docPageSize=8` and
+set `osmDocs` to the number of OSM rows before the imported addresses.
+An OSM prefix uses up to 16 rows per page. The writer probes up to 96
+civic rows separately. It picks the largest of 32, 24 or 16 rows whose
+sampled compressed mean is at most 1,792 bytes and peak at most 2,304
+bytes, falling back to 8. Tails shorter than 32 rows fit in one page.
+These are sampling thresholds, not hard limits on subsequent pages.
+Optional details and geometry use sparse, independent 32-row pages.
+
+Deploy updated JS and Rust readers before enabling `numericDocDeltas`.
+Readers at `524ee46` support the page sizes but cannot decode numeric
+deltas. This option only affects mixed primary pages. A generation
+declares the extension with `docs.pages.numeric_deltas="zigzag-i32-e7-v1"`.
+Each RFPC column starts with a zero predictor. Tag 7 contains a zigzag
+signed 32-bit change as an unsigned LEB128 integer. Add the change to
+the predictor using checked signed 32-bit arithmetic. Divide the result
+by 10,000,000 for `lat` and `lon` and use it directly for other fields.
+The writer requires identical decoded f64 bits. Otherwise it emits the
+existing f64 tag, including for signed zero and overflow. Only tag 7
+updates the predictor. A generation update can retain unmarked older
+pages. Disabling deltas forces a full rebuild if any generation uses them.
+
+Example commands from this directory with compatible readers installed:
+
+```sh
+export RF_DOC_PAGE_SIZE=8 RF_ADAPTIVE_DOC_PAGES=true RF_MIXED_DOC_PAGES=true
+export RF_NUMERIC_DOC_DELTAS=true
+RF_OSM_DOCS=0 cargo run --release --locked --example build -- addresses.gz output
+node tests/reader.mjs
+```
+
+### Local measurements
+
+The baseline was the mixed writer at `d13fde7`. Both builds used the same
+ordered input, with all rows counted as OSM for Andorra and Albania and
+zero for the Arkansas civic sample. Build seconds are medians of three
+alternating release runs on macOS. Shard bytes exclude `_build`. Preview
+bytes are the mean response body bytes for 100 cold JS reader calls
+with 20 uniformly sampled row IDs, including pointer reads and excluding
+manifest loading. All hydrated records matched the baseline.
+
+| Sample | Shard bytes | Build seconds | Sparse preview bytes | p95 primary member bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Andorra, 13,476 | 2,982,747 → 2,856,102 | 0.41 → 0.40 | 45,617 → 44,312 | 1,102 → 952 |
+| Albania, 147,217 | 29,068,417 → 27,832,514 | 4.30 → 4.31 | 25,020 → 23,106 | 1,069 → 935 |
+| Arkansas, 100,000 | 9,702,365 → 8,888,716 | 2.06 → 2.03 | 47,812 → 43,135 | 2,026 → 1,772 |
+
+The ordered civic sample kept 32 rows. Shuffling the same records with
+Python's `random.Random(11).shuffle` selected 24, reducing p95 member
+size from 2,443 to 1,774 bytes. Mean sparse reads dropped from 62,558 to
+47,610 bytes but requests increased from 31.68 to 33.08 per call.
+This stress case deliberately removes address locality.
+
+### Immutable object reuse
+
+A separate test used the original mixed format and frozen Albania scoring
+statistics. Appending “ Central” to the name and search name of one venue
+(row 73,634) left 19 of 37 rebuilt immutable files unchanged by relative
+key and SHA-256. They accounted for 12,705,297 of 28,609,614 bytes. A
+generation retained all 37 previous files and added 23 files totaling
+6,897 bytes. This compares local `.bin` and `.bin.gz` inventories only.
+Use `RF_SCORING_STATS=stats/scoring-stats.json` with the build example
+to reuse a profile when rebuilding a modified corpus.
+
+Simulating content-based splits of the 7,188,523-byte rebuilt primary
+pack at 256 KiB, 1 MiB and 4 MiB targets gave 22, 7 and 2 objects with
+224,395, 969,606 and 4,916,236 changed bytes respectively. Cuts were
+permitted after half a target at member hashes divisible by the target
+in bytes divided by 780, and forced at twice the target. This excludes
+pointer table changes. Generation reuse was cheaper for this edit, so
+the writer keeps the existing pack boundaries.

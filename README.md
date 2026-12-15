@@ -243,16 +243,19 @@ objects before refreshing direct regional URLs. The final scoring check
 still runs. A change of baseline rebuilds affected shards. Cross-region
 routing tables wait for all shards and retain the configured order.
 
-The production search pipeline samples up to 128 documents per segment
-and selects 8, 16 or 32 rows per compressed page. OSM places and civic
+The production search pipeline samples up to 128 OSM and 96 civic documents
+and selects 8, 16, 24 or 32 rows per compressed page. OSM places and civic
 addresses can use different sizes. Repeated strings share the gzip
 dictionary within each page. The map reads previews first and loads
 details on selection. Full records remain the reader default. Scattered
 full reads can cost more. The [benchmarks](native/search/BENCHMARKS.md)
 include both access patterns. Regions with spatial capsules keep dense records.
 
-Upgrade JS, Rust and WASM clients to Rangefind commit `524ee46` or a
-compatible release before using mixed pages. Version 0.6.2 may miss results.
+Upgrade JS, Rust and WASM clients to Rangefind commit `4440ead` or a
+compatible release before enabling the current writer. New mixed pages use
+[lossless numeric deltas](native/search/README.md). The reader at `524ee46`
+handles the original mixed pages but cannot read this extension. Readers
+with delta support accept both versions.
 Existing staged shards can finish without reindexing. New native uploads
 keep ordinal ID maps on the worker for incremental joins and mark them
 with `local_id_map`. Keep these files with their checkpoints. Offline builds
@@ -271,6 +274,17 @@ disk-backed ID join. Moves between windows and cells still meet by ID.
 Full builds and compaction still process every document. The [road cache](native/roads/README.md)
 can reuse unchanged routing shortcuts on subsequent runs.
 
+The extractor records block offsets in a bounded table while discovering
+ways and administrative boundaries. Later passes revisit relevant blocks in
+file order. Overflow falls back to full scans. With multiple workers and at
+least 8 GiB of disk and memory headroom, one search consumer can recheck
+pruned staged shards during a large region build. Missing dependencies,
+dense conversions and new builds still use normal admission limits.
+
+Before sending immutable search packs, the publisher lists the region and
+skips an object only if its key, size and single-part ETag match the local
+bytes. Multipart, missing and opaque tags trigger a normal upload. Canonical
+metadata retains its publication order.
 Before publishing, the worker checks pack inventories, decodes directory
 roots and queries the staged objects using the Rangefind reader. It repairs
 missing objects from retained files or rebuilds an affected search shard

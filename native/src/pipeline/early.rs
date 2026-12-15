@@ -242,6 +242,50 @@ impl Workers<'_, '_> {
         }
         Ok(())
     }
+    // One serial search consumer owns the roots and each completed shard.
+    // A pruned, staged shard needs only inventory and reader checks. It can
+    // overlap a large extraction without admitting another builder. Keep
+    // recovery, grouping, large legacy ID maps and rebuilds under the gate.
+    fn verify_ready(&self, region: &Value, stats_key: &str) -> Result<Option<PathBuf>> {
+        let k = id(region);
+        let row = self.lock().db["regions"][k].clone();
+        if row["cleaned"] != true || !row["stagedFingerprint"].is_string() {
+            return Ok(None);
+        }
+        let prefix = format!("shards/{k}");
+        let dir = self.root.join(&prefix);
+        if dir.with_extension("previous").try_exists()?
+            || dir.with_extension("partial").try_exists()?
+        {
+            return Ok(None);
+        }
+        let (identity, published, reused) =
+            self.search_checkpoint(region, stats_key, &dir, &row)?;
+        if published || !reused || row["stagedFingerprint"] != identity {
+            return Ok(None);
+        }
+        let m = read(&dir.join("manifest.min.json"))?;
+        if !m["generations"].is_null()
+            || !m["docs"]["pages"].is_object()
+            || !m["docs"]["pointers"].is_null()
+            || (m["local_id_map"] != true && !parallel::light_shard(&row))
+        {
+            return Ok(None);
+        }
+        self.check()?;
+        let store = self.store.as_ref().context("missing store")?;
+        if !verify::shard(store, &dir, &prefix, &row["builtFingerprint"])? {
+            return Ok(None);
+        }
+        self.check()?;
+        // The cleaned flag is durable before pruning begins. Finish any
+        // cleanup interrupted by a previous stop after rechecking the packs.
+        if !self.args.keep_artifacts || self.args.prune {
+            prune_shard(&dir)?;
+        }
+        Ok(Some(dir))
+    }
+
     pub(super) fn stream_search(
         &self,
         baseline: Option<Baseline>,
@@ -256,9 +300,12 @@ impl Workers<'_, '_> {
         // Drain small completed checkpoints first after upgrading a running
         // job. New arrivals are bounded to avoid building a second backlog.
         ready.sort_by_key(|r| {
-            self.lock().db["regions"][id(r)]["docs"]
-                .as_u64()
-                .unwrap_or(u64::MAX)
+            let job = self.lock();
+            let row = &job.db["regions"][id(r)];
+            (
+                !row["stagedFingerprint"].is_string(),
+                row["docs"].as_u64().unwrap_or(u64::MAX),
+            )
         });
         eprintln!(
             "[{}] streaming regional search with {} ready checkpoints",
@@ -271,24 +318,38 @@ impl Workers<'_, '_> {
             let worker = scope.spawn(move || -> Result<()> {
                 for region in ready.into_iter().chain(rx) {
                     let k = id(&region);
-                    let light = parallel::light_shard(&self.lock().db["regions"][k]);
-                    gate.run(self, light, || {
-                        let dir = self
-                            .search(&region, &stats.path, &stats.key, true)
-                            .with_context(|| format!("staging search for {k}"))?;
+                    self.check()?;
+                    let checked = if self.args.region_workers > 1 && self.headroom() {
+                        self.verify_ready(&region, &stats.key)
+                            .with_context(|| format!("checking staged search for {k}"))?
+                    } else {
+                        None
+                    };
+                    let finish = |dir: &Path, prior: &mut Roots| -> Result<()> {
                         let drift = self.lock().config["statsDriftRatio"]
                             .as_f64()
                             .unwrap_or(0.1);
                         let published = publish(
                             self.store.as_ref().context("missing store")?,
                             prior,
-                            &dir,
+                            dir,
                             k,
                             drift,
                         )?;
                         self.retire_input(k, published)?;
                         self.finish(k)
-                    })?;
+                    };
+                    if let Some(dir) = checked {
+                        finish(&dir, prior)?;
+                    } else {
+                        let light = parallel::light_shard(&self.lock().db["regions"][k]);
+                        gate.run(self, light, || {
+                            let dir = self
+                                .search(&region, &stats.path, &stats.key, true)
+                                .with_context(|| format!("staging search for {k}"))?;
+                            finish(&dir, prior)
+                        })?;
+                    }
                 }
                 Ok(())
             });
@@ -397,6 +458,20 @@ mod tests {
             // Simulate both upgrade paths. A pruned dense checkpoint
             // migrates only documents. A missing facet must be repaired.
             let identity = row["builtFingerprint"].clone();
+            {
+                let group = Workers::new(&mut job);
+                // A large region holds the only build permit. Verification
+                // must still complete and finish an interrupted prune.
+                fs::create_dir_all(dir.join("docs/page-packs"))?;
+                let gate = Gate::default();
+                gate.run(&group, false, || {
+                    assert_eq!(group.verify_ready(r, &digest(&summary))?, Some(dir.clone()));
+                    assert!(gate.slots.lock().unwrap().exclusive);
+                    assert!(!dir.join("docs/page-packs").exists());
+                    Ok(())
+                })?;
+                assert!(group.verify_ready(r, "changed-scoring")?.is_none());
+            }
             let full = read(&dir.join("manifest.json"))?;
             let facet = format!(
                 "{prefix}/facets/packs/{}",
@@ -427,6 +502,8 @@ mod tests {
                 assert!(!verify::inspect(&store, &dir, &prefix, &identity, false)?);
             }
             let group = Workers::new(&mut job);
+            // Neither a dense legacy shard nor a deleted facet may bypass the build gate.
+            assert!(group.verify_ready(r, &digest(&summary))?.is_none());
             group.search(r, &stats, &digest(&summary), true)?;
             assert_eq!(store.previous(&key)?.bytes.unwrap(), b"live");
             let updated = read(&dir.join("manifest.min.json"))?;

@@ -57,7 +57,7 @@ fn measure(raw: &[u8], fields: &[Value], only_address: bool) -> usize {
                     pos += n;
                     if tag == 4 && enabled && n > 1 {
                         if let Some(&reference) = seen.get(key) {
-                            dst.push(7);
+                            dst.push(8);
                             dst.var(reference);
                             continue;
                         }
@@ -70,6 +70,9 @@ fn measure(raw: &[u8], fields: &[Value], only_address: bool) -> usize {
                         let len = var(raw, &mut pos);
                         pos += len;
                     }
+                }
+                7 => {
+                    var(raw, &mut pos);
                 }
                 _ => panic!("unsupported value"),
             }

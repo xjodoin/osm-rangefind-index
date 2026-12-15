@@ -2,6 +2,7 @@
 //! are durable. Compare-and-swap short public roots against the observed ETag.
 use anyhow::{ensure, Context, Result};
 use futures::TryStreamExt;
+use md5::{Digest, Md5};
 use object_store::{
     aws::AmazonS3Builder, path::Path as Key, Attribute, Attributes, ObjectStore, PutMode,
     PutOptions, UpdateVersion,
@@ -211,6 +212,55 @@ impl Store {
         }
         Ok(())
     }
+    // A matching object key is necessary but insufficient. Only skip a
+    // single-part PUT if the remote length and digest agree with local bytes.
+    // Opaque, missing or multipart ETags take the normal upload path.
+    fn matches_pack(data: &[u8], remote: Option<&(u64, Option<String>)>) -> bool {
+        let Some((size, Some(tag))) = remote else {
+            return false;
+        };
+        if data.is_empty() || *size != data.len() as u64 {
+            return false;
+        }
+        let tag = tag
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(tag);
+        tag.len() == 32 && hex::encode(Md5::digest(data)).eq_ignore_ascii_case(tag)
+    }
+
+    fn sync_search(&self, prefix: &str, files: &[(std::path::PathBuf, String)]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let stem = format!("{prefix}/");
+        let known = self.inventory(prefix)?;
+        let reused = self.pool.install(|| {
+            files
+                .par_iter()
+                .map(|(path, key)| -> Result<u64> {
+                    crate::running()?;
+                    let rel = key
+                        .strip_prefix(&stem)
+                        .context("pack outside search prefix")?;
+                    let data = fs::read(path)?;
+                    if Self::matches_pack(&data, known.get(rel)) {
+                        return Ok(data.len() as u64);
+                    }
+                    self.send(key, data)?;
+                    Ok(0)
+                })
+                .try_reduce(|| 0, |a, b| Ok(a + b))
+        })?;
+        if reused > 0 {
+            eprintln!(
+                "[{}] reused {reused} remote bytes in {prefix}",
+                crate::now()
+            );
+        }
+        // The mandatory post-upload inventory and reader probe are in verify::shard.
+        Ok(())
+    }
     pub fn upload_files(&self, dir: &Path, prefix: &str, keys: &[String]) -> Result<()> {
         let mut files = vec![];
         for key in keys {
@@ -296,7 +346,9 @@ impl Store {
                 "missing shard manifests"
             );
         }
-        if mode == Tree::All && prefix.starts_with("routes/") {
+        if mode == Tree::SearchPacks {
+            self.sync_search(prefix, &files)?;
+        } else if mode == Tree::All && prefix.starts_with("routes/") {
             self.sync_packs(prefix, &files)?;
         } else {
             self.pool.install(|| {
@@ -363,6 +415,31 @@ mod tests {
             .is_err());
         assert_eq!(store.previous(key)?.bytes.unwrap(), b"old");
         assert!(store.previous("shards/q/mutable.bin")?.bytes.is_none());
+        Ok(())
+    }
+    #[test]
+    fn search_pack_reuse_requires_exact_bytes_and_a_single_part_tag() {
+        let data = b"hello";
+        let md5 = "5d41402abc4b2a76b9719d911017c592";
+        let matches = |n, tag: &str| Store::matches_pack(data, Some(&(n, Some(tag.into()))));
+        assert!(matches(5, md5));
+        assert!(matches(5, &format!("\"{md5}\"")));
+        assert!(!matches(6, md5));
+        assert!(!matches(5, "5d41402abc4b2a76b9719d911017c590"));
+        assert!(!matches(5, &format!("{md5}-2")));
+        assert!(!Store::matches_pack(data, None));
+        assert!(!Store::matches_pack(data, Some(&(5, None))));
+    }
+    #[test]
+    fn search_upload_repairs_same_size_corruption() -> Result<()> {
+        let s = memory();
+        let d = tempfile::tempdir()?;
+        let key = "0000.2cf24dba5fb0a30e26e83b2a.bin.gz";
+        let path = format!("shards/q/{key}");
+        fs::write(d.path().join(key), b"hello")?;
+        s.send(&path, b"wrong".to_vec())?;
+        s.upload_tree(d.path(), "shards/q", Tree::SearchPacks)?;
+        assert_eq!(s.previous(&path)?.bytes.unwrap(), b"hello");
         Ok(())
     }
     #[test]
