@@ -276,6 +276,8 @@ fn combined_accessibility_constraints_precede_the_nearest_limit() -> Result<()> 
             doc["details"] = json!({"wheelchair":"yes","payment_contactless":"yes"});
         } else if i == 201 {
             doc["details"] = json!({"wheelchair":"designated","payment_contactless":"yes"});
+        } else if i == 202 {
+            doc["details"] = json!({"wheelchair":["yes","designated","yes"],"payment_cards":"yes"});
         } else if i % 2 == 0 {
             doc["details"] = json!({"wheelchair":"yes","payment_cards":"yes"});
         } else {
@@ -304,6 +306,9 @@ fn combined_accessibility_constraints_precede_the_nearest_limit() -> Result<()> 
         meta["fields"]["payment_contactless"]["values"]["1"]["count"],
         129
     );
+    // Retain both codes for node/202 and count its repeated value once.
+    assert_eq!(meta["fields"]["wheelchair"]["values"]["1"]["count"], 128);
+    assert_eq!(meta["fields"]["wheelchair"]["values"]["3"]["count"], 2);
     let query = json!({"q":"wheelchair-accessible cafe with contactless","near":{"lat":45.5,"lon":-73.5},"size":18});
     let run = || -> Result<Vec<Value>> {
         let transport = Rc::new(FileTransport::new());
@@ -315,6 +320,19 @@ fn combined_accessibility_constraints_precede_the_nearest_limit() -> Result<()> 
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         let response = call(&reader, "osm.search", query.clone())?;
         eprintln!("Combined constraint reads {:?}", transport.stats());
+        let designated = call(
+            &reader,
+            "search",
+            json!({"q":"","geo":{"near":{"lat":45.5,"lon":-73.5},"sort":"distance"},
+                "filters":{"facets":{"wheelchair":["designated"]}},"size":10}),
+        )?;
+        let ids: Vec<_> = designated["results"]
+            .as_array()
+            .context("missing designated hits")?
+            .iter()
+            .map(|hit| hit["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!("node/201"), json!("node/202")]);
         Ok(response["results"]
             .as_array()
             .context("missing hits")?

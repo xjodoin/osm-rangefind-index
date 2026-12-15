@@ -1,5 +1,5 @@
-//! Retain only two small facet codes per place. On multivalued rows the
-//! affected fast path is disabled; exact doc-value filters still apply.
+//! Retain only two small facet codes per place. Multivalued type or category
+//! rows use exact doc values. Detail postings include every distinct value.
 use crate::binary::{object, Encode, Packs};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -15,13 +15,13 @@ struct SparseFacet {
 }
 
 impl SparseFacet {
-    fn add(&mut self, code: Option<u16>, doc: u32) {
-        if self.count >= 262_144 || !matches!(code, Some(1..=16)) {
+    fn add(&mut self, code: u32, doc: u32) {
+        if self.count >= 262_144 || !matches!(code, 1..=16) {
             self.rows.clear();
             self.count = usize::MAX;
             return;
         }
-        self.rows.entry(code.unwrap()).or_default().push(doc);
+        self.rows.entry(code as u16).or_default().push(doc);
         self.count += 1;
     }
 }
@@ -47,8 +47,8 @@ impl Filters {
         }
         self.codes.push(codes.map(Option::unwrap_or_default))
     }
-    pub fn detail(&mut self, field: &'static str, code: Option<u16>, doc: u32) {
-        if code != Some(0)
+    pub fn detail(&mut self, field: &'static str, codes: &[u32], doc: u32) {
+        if !codes.is_empty()
             && matches!(
                 field,
                 "wheelchair"
@@ -63,7 +63,12 @@ impl Filters {
                     | "fee"
             )
         {
-            self.details.entry(field).or_default().add(code, doc);
+            // Facet::add returns sorted, unique codes, exactly as encoded
+            // in the fallback column. Never truncate to a single value.
+            let postings = self.details.entry(field).or_default();
+            for &code in codes {
+                postings.add(code, doc);
+            }
         }
     }
     pub fn kind(&self, doc: u32) -> u16 {
@@ -172,4 +177,15 @@ impl Filters {
         manifest["block_filters"] = json!(filters);
         Ok(())
     }
+}
+
+#[test]
+fn detail_postings_fail_closed_when_a_code_exceeds_the_limit() {
+    let mut facet = SparseFacet::default();
+    facet.add(1, 10);
+    facet.add(2, 10);
+    assert_eq!(facet.rows.len(), 2);
+    facet.add(17, 11);
+    facet.add(1, 12);
+    assert!(facet.rows.is_empty());
 }

@@ -752,7 +752,7 @@ struct Facet {
     summary: Vec<u32>,
 }
 impl Facet {
-    fn add(&mut self, v: &Value) -> Option<u16> {
+    fn add(&mut self, v: &Value) -> Vec<u32> {
         self.offsets.push(self.data.len() as u32);
         let mut codes = vec![];
         for val in strings(v) {
@@ -768,14 +768,9 @@ impl Facet {
         }
         codes.sort_unstable();
         codes.dedup();
-        let scalar = match codes.as_slice() {
-            [] => Some(0),
-            [code] => u16::try_from(*code).ok(),
-            _ => None,
-        };
         self.data.var(codes.len());
         let mut prev = 0;
-        for code in codes {
+        for &code in &codes {
             self.data.var((code - prev) as usize);
             prev = code;
             self.values[code as usize - 1].1 += 1;
@@ -787,7 +782,7 @@ impl Facet {
                 self.summary[word] |= 1 << (code % 32);
             }
         }
-        scalar
+        codes
     }
     fn words(&self) -> usize {
         self.values.len() / 32 + 1
@@ -846,15 +841,19 @@ impl Columns {
     ) -> Result<()> {
         let mut codes = [None; 2];
         for (i, &key) in FACETS.iter().enumerate() {
-            let scalar = self.facets[i].add(if i < 2 {
+            let values = self.facets[i].add(if i < 2 {
                 &doc[key]
             } else {
                 &doc["details"][key]
             });
             if i < 2 {
-                codes[i] = scalar;
+                codes[i] = match values.as_slice() {
+                    [] => Some(0),
+                    [code] => u16::try_from(*code).ok(),
+                    _ => None,
+                };
             } else {
-                filters.detail(key, scalar, index);
+                filters.detail(key, &values, index);
             }
         }
         filters.add(codes);

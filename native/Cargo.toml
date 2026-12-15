@@ -18,7 +18,7 @@ chrono = "0.4"
 flate2 = { version="1", features=["zlib-rs"] }
 osmpbf = "0.3"
 roaring = "0.11"
-rangefind = { git="https://github.com/xjodoin/rangefind", rev="44dc5453be1e689ca2899afd741346219f8cb190", default-features=false, features=["engine","osm"] }
+rangefind = { git="https://github.com/xjodoin/rangefind", rev="a0e9557b752e42f223d04060b4bb26164401f1e1", default-features=false, features=["engine","osm"] }
 reqwest = { version="0.12", default-features=false, features=["blocking","rustls-tls","json"] }
 sha2="0.10"
 futures="0.3"
