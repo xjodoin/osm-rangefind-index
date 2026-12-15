@@ -1,5 +1,5 @@
 //! Portable v1 health resource partitions. Keep normalization and prefix
-//! selection in sync with Rangefind's resource_index.js query engine.
+//! selection in sync with the Rangefind directory reader.
 use anyhow::{ensure, Context, Result};
 use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};

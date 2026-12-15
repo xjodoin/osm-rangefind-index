@@ -10,14 +10,14 @@ for client-only routing, travel-time matrices, and itinerary planning.
 The scheduled job and R2 garbage collector run as a single Rust executable.
 It reads PBFs directly, imports address sources, builds road graphs, writes
 search shards and routing tables, publishes to R2 and refreshes the Canadian
-place list. It needs no Node, npm, Python, rclone or native addon at runtime.
+place list. The standalone binary contains the encoders and the R2 client.
 The systemd launcher loads the environment, sets scheduling priority and
 redirects logs before handing control to the executable.
 
 ## Setup
 
 Build with stable Rust and a C toolchain for bundled SQLite and libdeflate.
-The lockfile pins the Rangefind v0.6.2 reader and analysis code.
+The lockfile pins the Rangefind Rust reader and analysis code.
 
 ```sh
 cargo build --locked --release --manifest-path native/Cargo.toml
@@ -31,8 +31,7 @@ scripts/nightly.sh --help
 ```
 
 The launcher uses `OSM_INDEXER_BIN` when set, then the installed executable,
-then the local release build. A missing executable is an error. The former
-JavaScript implementation remains available as a development oracle.
+then the local release build. A missing executable is an error.
 
 ## Optional address and postal authorities
 
@@ -86,11 +85,6 @@ coverage boxes. This avoids safe-to-eliminate cross-border and state/province
 duplication while retaining bbox overlap for regions without authoritative
 codes, including antimeridian-spanning regions.
 
-Run `npm run benchmark:addresses` to compare sequential and four-job partition
-throughput with deterministic synthetic country/subdivision overlap. Use
-`-- --jobs N --rows-per-job N --parallelism N --network-delay-ms N` to model a
-specific host or source profile.
-
 The native runner can build two small regions at a time. Each region
 shares a single downloaded PBF across all enabled profiles. Address workers and R2 transfers have bounded
 parallelism. The launcher defaults to `ADDRESS_CANDIDATE_CACHE=0` to avoid
@@ -143,27 +137,39 @@ The route lane is incremental and resumable at region/profile boundaries:
 - the R2 collector reads the catalog and verifies each binary route root
   before marking old packs inside a live regional prefix for retirement.
 
-See [native roads](native/roads/README.md) for reader and route checks.
-The legacy `npm run benchmark:roads` is available for comparisons. It
-downloads Liechtenstein into a temporary directory, exercises the legacy
-extract/build worker, opens the result through positional file reads, and
-calculates a real route. Set `ROAD_BENCH_PBF_URL` to test another extract.
+See [native roads](native/roads/README.md) for reproducible shared-scan and
+partition-cache benchmarks.
 
 ## The shard set
 
 `regions.json` ships with the **full planet: 310 shards** (187 countries
 covered, ≈78.6 GiB of PBF downloads), generated from Geofabrik's official
-region index by `scripts/generate_regions.mjs`. The policy is size-driven:
-country-level everywhere, and any region whose PBF exceeds
-`EXPAND_PBF_GIB` (2.5 GiB) with available subregions splits into them —
+region index by the Rust `generate_regions` example. The policy is size-driven.
+Start at country level and split regions over 2.5 GiB with available subregions —
 currently the US (53 states), France (27 régions, overseas territories get
 their own coverage bboxes), Germany (16 Bundesländer), Canada (13
 provinces — Québec is its own shard), and Russia (10 federal districts).
 Overlapping combined extracts (dach, alps, britain-and-ireland, US
 macro-regions…) are excluded, double-coverage is guarded by an ISO-3166
 check, and short-id collisions are parent-qualified (`us-georgia` vs the
-country `georgia`). Re-run the generator to refresh the list — it
-HEAD-verifies every URL — or trim `regions.json` to a subset any time.
+country `georgia`).
+
+Preview the proposed configuration from the repository root. Remove
+`--dry-run` to atomically replace the configuration file. A full regeneration
+replaces the region list. Use `--bboxes-only` to preserve IDs, overrides and
+source paths while refreshing coverage and ISO metadata. Both operations
+preserve top-level settings. Review changes before resuming an active job
+because the region configuration participates in its checkpoint identity.
+
+```sh
+cargo run --manifest-path native/Cargo.toml --release --locked --example generate_regions -- --dry-run
+cargo run --manifest-path native/Cargo.toml --release --locked --example generate_regions -- --bboxes-only --dry-run
+```
+
+Full regeneration checks each selected extract with a HEAD request.
+`--no-verify` omits checks for leaves but still fetches sizes used for splitting.
+`--index` accepts a saved Geofabrik index-v1.json. Use `--config` to operate
+on a separate copy of regions.json.
 
 ## Manual runs
 
@@ -350,8 +356,8 @@ to `logs/indexing.log` by default; each service selects its own log file with
   verifies the uploaded packs, both root manifests and the versioned shard,
   it can replace the old input immediately. A hard link keeps the replacement
   readable at both names until the new state is durable. A deferred region
-  retains its pending input until final publication. The old Node job must be stopped before
-  switching. Keep its configuration and provider directories intact.
+  retains its pending input until final publication. Keep the configuration
+  and provider directories intact during upgrades.
 - Global scoring stays frozen until coverage changes or the document count
   drifts past `statsDriftRatio`. Use `--force-stats` to refresh explicitly.
   [Search updates](native/search/README.md) verify the base corpus and
@@ -378,69 +384,36 @@ cd native
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --release --locked -- -D warnings
 cargo test --workspace --release --locked
-cd ..
-# Optional reference reader and legacy regression suite, Node 22 or newer.
-npm ci
-npm test
-node native/search/tests/reader.mjs
-node native/tests/readers.mjs /path/to/reference/public/rangefind /path/to/native/public/rangefind
+cargo test --release --locked --example generate_regions
+# Browser UI check, using Google Chrome or STATUS_BROWSER.
+cargo test --release --locked --test status -- --ignored
 ```
 
-The last command compares two builds using the same Monaco and Luxembourg
-extracts and matching regions. On a local two-region test without external
-addresses, 343,806 documents and six road graphs took 35.91 seconds in Rust
-and 71.99 seconds in the Node plus Rust builder. Public files excluding
-`_build` totaled 202,773,715 and 274,565,231 bytes respectively. All 29
-reader probes matched. These are single runs on a development machine.
-Worldwide throughput and storage also depend on address mix and host load.
+The integration suite builds flat and grouped shards, queries them through
+the Rust reader, publishes a local generation update and checks that replaced
+rows disappear. It also runs the healthcare encoder with an empty executable
+search path and validates all seven compressed partitions. The separate
+[healthcare collectors](scripts/health/README.md) use Python.
 
 ## Serving
 
-Point a Cloudflare custom domain (or Worker) at the bucket and open it with
-rangefind — no server:
+Point a Cloudflare custom domain at the bucket. Browser clients can use
+the Rangefind WebAssembly package to query the published index.
 
 ```js
-import { createSearch } from "rangefind";        // browser
-const engine = await createSearch({ baseUrl: "https://osm.example.com/" });
-await engine.search({ q: "1234 rue sainte-catherine", size: 5 });
-await engine.search({ q: "", geo: { near: { lat: 45.5, lon: -73.6 }, sort: "distance" } });
+import { createSearch } from "rangefind";
+const engine = await createSearch({ baseUrl: "https://osm.rangefind.dev/" });
+try {
+  const result = await engine.osm.search({ q: "Andorra la Vella", size: 5 });
+  console.log(result.results);
+} finally {
+  engine.close();
+}
 ```
 
-For generic same-region or cross-region routing, open the advertised catalog;
-regional graphs and portal ranges are fetched lazily:
-
-```js
-import { openRouteCatalogUrl } from "rangefind/route";
-
-const roads = await openRouteCatalogUrl(
-  "https://osm.rangefind.dev/routes/catalog.json",
-  { profile: "car" }
-);
-const trip = await roads.route({
-  from: { lat: 45.5019, lon: -73.5674 },
-  to: { lat: 43.6532, lon: -79.3832 }
-});
-```
-
-For a multi-stop itinerary known to remain in one region, select the catalog
-entry whose bbox contains every stop and open that graph directly:
-
-```js
-import { openRouteGraphUrl } from "rangefind/route";
-
-const catalog = await fetch("https://osm.rangefind.dev/routes/catalog.json").then(r => r.json());
-const quebec = catalog.indexes.find(index => index.region === "quebec" && index.profile === "car");
-const roads = await openRouteGraphUrl(`https://osm.rangefind.dev/${quebec.base}`);
-
-const trip = await roads.itinerary({
-  stops: [
-    { lat: 45.5019, lon: -73.5674 },
-    { lat: 45.6066, lon: -73.7124 },
-    { lat: 45.5088, lon: -73.5540 }
-  ],
-  openEnd: true
-});
-```
+For routing, start at `routes/catalog.json`. Each region and profile entry
+names its base path and route manifest. See the
+[road graph rollout](deploy/road-index-rollout.md) for verification steps.
 
 `deploy/cloudflare-cache-rules.json` enables a one-year edge and browser TTL
 for content-addressed `.bin` and `.bin.gz` objects on `osm.rangefind.dev`,

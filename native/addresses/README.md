@@ -2,7 +2,7 @@
 
 The indexer calls `prepare_with_control` once with the configured providers and
 all region boundaries. It calls `enrich_with_control` for each region requiring a
-fresh corpus. Neither path uses a subprocess, Node or an external decompressor.
+fresh corpus. The importer decompresses inputs in process.
 
 - Providers can be local files, HTTP(S) files or OpenAddresses batch jobs.
   Use `path` for a local file. CSV, TSV and JSONL support plain, gzip and ZIP
@@ -28,38 +28,15 @@ fresh corpus. Neither path uses a subprocess, Node or an external decompressor.
 ## Checks and comparison
 
 Run from `native/addresses`. The Rust tests use local fixtures and a loopback
-HTTP server. The optional JS oracle uses the reference package from the
-indexer's `npm ci` installation. Its input decoder preserves UTF-8 characters
-that span compression chunks. The real-data test reads the local
-[GeoNames Canadian postal code archive](https://download.geonames.org/export/zip/CA_full.csv.zip)
-and requires `unzip` only on the reference side.
+HTTP server. The comparison example accepts a fixture directory containing
+`address-sources.json`, `regions.json` and `osm.jsonl.gz`. It prints counts
+and timings for partitioning and enrichment.
 
 ```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo build --release --example compare
-node tests/compare.mjs
-node tests/compare.mjs /path/to/CA_full.csv.zip
+cargo test --release --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo run --release --locked --example compare -- /path/to/fixture /path/to/isolated-work
 ```
-
-The test compares every regional partition count and the SHA-256 digest of
-the decompressed Québec corpus, on both cold and candidate-cache passes.
-Times exclude network transfer, process startup and verification. Enrichment
-includes writing a gzip corpus. A paired run on macOS arm64 with Node 24.10.0
-used 900,676 GeoNames records from December 14, 2026, routed across 13 Canadian
-regions, and 226,644 Québec postal documents plus one base record.
-
-| Measure | JS | Rust |
-| --- | ---: | ---: |
-| Canada partitioning | 2,614 ms | 1,298 ms |
-| Québec cold enrichment | 8,616 ms | 1,982 ms |
-| Québec replay | 586 ms | 204 ms |
-| Canada partition bytes | 171,455,150 | 8,173,022 |
-| Québec output bytes | 7,553,340 | 7,153,916 |
-
-The synthetic 200,000-row fixture also matched all 171,072 output documents.
-These comparisons cover address processing only. They exclude PBF extraction,
-search and road indexing, uploads and cleanup.
 
 ## Preflight for existing partitions
 

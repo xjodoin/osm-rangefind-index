@@ -1,4 +1,4 @@
-//! Standalone weekly OSM indexer. Runs without Node, npm, Python or a shell.
+//! Standalone OSM indexer and R2 maintenance commands.
 use anyhow::{ensure, Context, Result};
 use chrono::{Local, SecondsFormat, Utc};
 use clap::Parser;

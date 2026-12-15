@@ -985,6 +985,73 @@ mod tests {
         Ok(())
     }
 
+    // Exercise the real shard writer and generation manifests. Every
+    // binary emitted for a live shard must be reachable through GC.
+    #[test]
+    fn generated_search_packs_survive_collection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = |name: &str| tmp.path().join(name);
+        let mut docs: Vec<_>=(0..128).map(|i|json!({
+            "id":format!("node/{i}"), "name":format!("Rivière {i}"),
+            "search_name":format!("Rivière {i}"), "details":{"brand":"Café"},
+            "category":"amenity","type":"cafe","lat":45.5,"lon":-73.5,"geo_lat":45.5,"geo_lon":-73.5
+        })).collect();
+        let save = |path: &str, rows: &[Value]| {
+            std::fs::write(
+                file(path),
+                rows.iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        save("before", &docs)?;
+        docs[3]["name"] = json!("Bistro");
+        docs[3]["search_name"] = json!("Bistro");
+        save("after", &docs)?;
+        let config = json!({"docPageSize":8,"adaptiveDocPages":true,"mixedDocPages":true,"numericDocDeltas":true,"osmDocs":31});
+        rf_search::build(&file("before"), &file("base"), &config)?;
+        let update = rf_search::update(
+            &file("base"),
+            &file("before"),
+            &file("after"),
+            &file("updated"),
+            &config,
+        )?;
+        ensure!(update["generations"].is_array(), "missing test generation");
+        for dir in [file("base"), file("updated")] {
+            let store = Store::new(Arc::new(InMemory::new()), "test")?;
+            store.tree(&dir, "shards/q")?;
+            let mut protected = Protected::default();
+            search(
+                &store,
+                &Inventory::default(),
+                COMPACT,
+                false,
+                &mut protected,
+            )?;
+            let mut packs = 0;
+            for entry in walkdir::WalkDir::new(&dir)
+                .into_iter()
+                .filter_entry(|e| e.file_name() != "_build")
+            {
+                let entry = entry?;
+                let name = entry
+                    .path()
+                    .strip_prefix(&dir)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if immutable(&name) {
+                    let key = format!("shards/q/{name}");
+                    ensure!(protected.contains(&key), "unprotected live pack {key}");
+                    packs += 1;
+                }
+            }
+            ensure!(packs > 0, "no test packs");
+        }
+        Ok(())
+    }
+
     #[test]
     fn generations_resolve_lazy_tables_and_reject_cycles() -> Result<()> {
         let store = fixture()?;

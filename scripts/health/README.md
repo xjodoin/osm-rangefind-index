@@ -20,8 +20,8 @@ See [the notices](NOTICE.md) and [baseline results](RESULTS.md).
 
 Use Linux, Python 3.12, GNU tools and the installed Rust indexer. Run from
 /srv/osm-rangefind-index as the ubuntu service user. Allow at least 6 GB free.
-The Python collectors stream JSON lines into `osm-indexer health`. The
-reference JavaScript encoder is only needed for compatibility tests.
+The Python collectors stream JSON lines into `osm-indexer health`. The Rust
+integration tests run that executable with a seven-partition fixture.
 
 ```sh
 python3 -m venv work/health/venv

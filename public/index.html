@@ -273,20 +273,23 @@
       <p>Point Rangefind at this origin. The runtime fetches only the manifests and immutable packs needed to answer each query.</p>
       <div class="content-grid">
         <div class="content-card">
-        <h2>Search from JavaScript</h2>
-        <p>Install <code>rangefind</code>, create the search engine, and query OpenStreetMap places directly from the browser or Node.</p>
-        <pre><code>npm install rangefind
+        <h2>Search with WebAssembly</h2>
+        <p>Use the <code>rangefind</code> browser package to query OpenStreetMap places with the Rust engine.</p>
+        <pre><code>import { createSearch } from "rangefind";
 
-import { createSearch } from "rangefind";
-
-const search = await createSearch({
+const engine = await createSearch({
   baseUrl: "https://osm.rangefind.dev/",
 });
 
-const result = await search.search({
-  q: "1234 rue sainte-catherine",
-  size: 5,
-});</code></pre>
+try {
+  const result = await engine.osm.search({
+    q: "Andorra la Vella",
+    size: 5,
+  });
+  console.log(result.results);
+} finally {
+  engine.close();
+}</code></pre>
         </div>
 
         <div class="content-card">
@@ -299,13 +302,10 @@ const result = await search.search({
           <a href="status.json"><span>Indexer status</span><code>status.json</code></a>
           <a href="routes/catalog.json"><span>Route catalog</span><code>routes/catalog.json</code></a>
         </div>
-        <pre><code>const nearby = await search.search({
-  q: "",
-  geo: {
-    near: { lat: 45.5, lon: -73.6 },
-    sort: "distance",
-  },
-});</code></pre>
+        <pre><code>const discovery = await fetch(
+  "https://osm.rangefind.dev/.well-known/rangefind.json"
+);
+console.log(await discovery.json());</code></pre>
         </div>
       </div>
     </section>

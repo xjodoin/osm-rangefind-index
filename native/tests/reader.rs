@@ -1,0 +1,260 @@
+//! Public Rust reader integration, including the published generation after
+//! a replacement. Fixtures exercise branch directories and compressed postings.
+use anyhow::{Context, Result};
+use flate2::read::GzDecoder;
+use rangefind::{engine::Engine, transport::FileTransport};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufWriter, Write},
+    path::Path,
+    process::{Command, Stdio},
+    rc::Rc,
+};
+
+fn write(path: &Path, docs: &[Value]) -> Result<()> {
+    let mut out = BufWriter::new(fs::File::create_new(path)?);
+    for doc in docs {
+        writeln!(out, "{doc}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+fn open(path: &Path) -> Result<Engine> {
+    Engine::open_blocking(
+        Rc::new(FileTransport::new()),
+        &format!("{}/", path.display()),
+        Default::default(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+fn call(reader: &Engine, method: &str, params: Value) -> Result<Value> {
+    reader
+        .call_blocking(method, params)
+        .map_err(|e| anyhow::anyhow!("{method}: {e}"))
+}
+
+#[test]
+fn search_and_update() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = |part: &str| tmp.path().join(part);
+    let mut docs = vec![
+        json!({"name":"Montréal","aliases":["Montreal"],"category":"place","type":"city","population":1500000}),
+        json!({"name":"Café Rose","category":"amenity","type":"cafe","street":"Rue Barbier","house_number":"10","city":"Montréal","postcode":"H3S 4C4","address":"10 Rue Barbier","address_search":"10 rue Barbier Montreal"}),
+    ];
+    for i in 0..16500 {
+        docs.push(json!({"name":format!("Demo {i}"),"type":if i%3==0 {"bakery"}else{"restaurant"},"category":"amenity"}));
+    }
+    for (i, row) in docs.iter_mut().enumerate() {
+        let lat = 45.5 + i as f64 * 0.00001;
+        row["id"] = json!(format!("node/{}", i + 1));
+        row["search_name"] = row["name"].clone();
+        row["lat"] = json!(lat);
+        row["geo_lat"] = json!(lat);
+        row["lon"] = json!(-73.5);
+        row["geo_lon"] = json!(-73.5);
+        if i < 40 {
+            row["details"] = json!({"brand":format!("Brand {i}")});
+        }
+    }
+    docs[4096]["details"] = json!({"brand":["Brand 39","Brand 0"]});
+    for i in [0, 1002, 1003, 1004, 16501] {
+        docs[i]["geometry"] = json!({"type":"Point","coordinates":[docs[i]["lon"],docs[i]["lat"]]});
+    }
+    write(&path("old"), &docs)?;
+    rf_search::stats(
+        &[("example".to_owned(), path("old"))],
+        &path("scoring.json"),
+    )?;
+    let mut fresh = docs.clone();
+    fresh[1]["name"] = json!("Bistro Bleu");
+    fresh[1]["search_name"] = json!("Bistro Bleu");
+    fresh.push(json!({"name":"Townsville","search_name":"Townsville","id":"node/new","category":"place","type":"city"}));
+    write(&path("fresh"), &fresh)?;
+    for mixed in [false, true] {
+        let base = path(if mixed { "mixed" } else { "flat" });
+        let updated = path(if mixed {
+            "updated-mixed"
+        } else {
+            "updated-flat"
+        });
+        let mut config = json!({"meta":{"region":"example"},"scoringStats":path("scoring.json"),"overrides":{"geoLeafSize":32,"geoCapsules":!mixed}});
+        if mixed {
+            config["docPageSize"] = json!(8);
+            config["adaptiveDocPages"] = json!(true);
+            config["mixedDocPages"] = json!(true);
+            config["numericDocDeltas"] = json!(true);
+            config["osmDocs"] = json!(1003);
+        }
+        let m = rf_search::build(&path("old"), &base, &config)?;
+        assert_eq!(m["meta"]["region"], "example");
+        assert_eq!(m["geo"]["fields"]["location"]["levels"], 2);
+        assert_eq!(m["features"]["geoCategoryCells"], true);
+        assert_eq!(m["features"]["geoCapsules"], !mixed);
+        let reader = open(&base)?;
+        if mixed {
+            assert_eq!(m["docs"]["pages"]["numeric_deltas"], "zigzag-i32-e7-v1");
+            assert_eq!(m["id_map_format"], "rf-id-map-ordinal-v1");
+            let selected = [0, 39, 40, 1002, 1003, 1004, 4096, 16501, 0];
+            let rows = selected.map(|i| [i, 0]);
+            let full = call(&reader, "hydrateRows", json!({"rows":rows}))?;
+            let preview = call(
+                &reader,
+                "hydrateRows",
+                json!({"rows":rows,"context":{"preview":true}}),
+            )?;
+            for (i, index) in selected.into_iter().enumerate() {
+                for key in ["id", "lat", "lon", "geometry", "details"] {
+                    assert_eq!(full[i][key], docs[index][key], "{index}/{key}");
+                }
+                assert_eq!(preview[i]["id"], docs[index]["id"]);
+                assert!(preview[i]["geometry"].is_null() && preview[i]["details"].is_null());
+                assert_eq!(
+                    preview[i]["detailsPending"].as_bool().unwrap_or(false),
+                    docs[index].get("details").is_some() || docs[index].get("geometry").is_some()
+                );
+            }
+        }
+        let search = |params| call(&reader, "search", params);
+        let branded =
+            search(json!({"q":"demo","filters":{"facets":{"brand":["Brand 39"]}},"size":10}))?;
+        let mut indices = branded["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["index"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        assert_eq!(indices, [39, 4096]);
+        let text = search(json!({"q":"cafe rose"}))?;
+        assert_eq!(text["results"][0]["id"], "node/2");
+        assert_eq!(text["results"][0]["postcode"], "H3S 4C4");
+        let suggest = call(&reader, "suggest", json!({"q":"mon"}))?;
+        let first = &suggest["suggestions"][0];
+        assert_eq!(first.get("text").unwrap_or(&first["display"]), "Montreal");
+        let addr = call(
+            &reader,
+            "searchAddressAuthority",
+            json!({"q":"10 Rue Barbier"}),
+        )?;
+        assert_eq!(addr["results"][0]["id"], "node/2");
+        let sorted = search(json!({"q":"","size":5,"sort":{"field":"population","order":"desc"}}))?;
+        assert_eq!(sorted["results"][0]["name"], "Montréal");
+        let nearby = search(
+            json!({"q":"","geo":{"near":{"lat":45.5,"lon":-73.5},"sort":"distance"},"filters":{"facets":{"type":["restaurant"]}},"size":4}),
+        )?;
+        for (i, id) in ["node/4", "node/5", "node/7", "node/8"].iter().enumerate() {
+            assert_eq!(nearby["results"][i]["id"], *id);
+        }
+        let osm = call(
+            &reader,
+            "osm.search",
+            json!({"q":"cafe","lat":45.5,"lon":-73.5,"limit":3}),
+        )?;
+        assert_eq!(osm["results"][0]["id"], "node/2");
+        rf_search::update(&base, &path("old"), &path("fresh"), &updated, &config)?;
+        let reader = open(&updated)?;
+        let search = |q: &str| call(&reader, "search", json!({"q":q}));
+        let changed = search("bistro bleu")?;
+        assert_eq!(changed["results"][0]["id"], "node/2");
+        assert_eq!(changed["results"][0]["generation"], 1);
+        assert_eq!(search("townsville")?["results"][0]["id"], "node/new");
+        assert_eq!(search("cafe rose")?["results"], json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn health_cli_and_native_search() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let output = dir.join("output");
+    let kinds = [
+        "pharmacy",
+        "family_doctor",
+        "specialist",
+        "hospital",
+        "clinic",
+        "lab",
+        "other",
+    ];
+    let mut input = Vec::new();
+    for (i, lat) in [46., 45.5].into_iter().enumerate() {
+        for kind in kinds {
+            let row = json!({"id":format!("{kind}/{i}"),"type":kind,"lat":lat,"lon":-73.5,"name":"Établissement du Lac","aliases":["Lake Health","Lac"],"details":{"address":"12 rue d’Été, Montréal","sources":[format!("test/{i}")]}});
+            writeln!(input, "{row}")?;
+        }
+    }
+    let hash = |b: &[u8]| hex::encode(Sha256::digest(b));
+    fs::write(dir.join("release"), "test\n")?;
+    fs::write(
+        dir.join("inputs.json"),
+        json!({"fixture":hash(&input)}).to_string(),
+    )?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_osm-indexer"))
+        .env("PATH", "/no-executables")
+        .arg("health")
+        .arg(dir)
+        .arg(&output)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(&input)?;
+    assert!(child.wait()?.success());
+    let manifest: Value = serde_json::from_slice(&fs::read(output.join("manifest.json"))?)?;
+    assert_eq!(manifest["inputs"]["fixture"], hash(&input));
+    assert_eq!(
+        manifest["partitions"].as_object().unwrap().len(),
+        kinds.len()
+    );
+    for kind in kinds {
+        let bytes = fs::read(output.join(format!("{kind}.json.gz")))?;
+        assert_eq!(
+            manifest["partitions"][kind],
+            json!({"count":2,"sha256":hash(&bytes)})
+        );
+        let part: Value = serde_json::from_reader(GzDecoder::new(&bytes[..]))?;
+        assert_eq!(part["type"], kind);
+        assert_eq!(part["version"], 1);
+        assert_eq!(
+            part["postings"],
+            json!({"eta":[0,1],"lac":[0,1],"lak":[0,1],"hea":[0,1],"rue":[0,1],"ete":[0,1],"mon":[0,1]})
+        );
+        // First query the actual compressed partition through the
+        // directory API. Then exercise the same records as a search shard.
+        let hits = rangefind::directory::search_resource_index(
+            &part,
+            "lake ete montreal",
+            &json!({"lat":45.5,"lon":-73.5,"limit":1}),
+        )
+        .map_err(|e| anyhow::anyhow!("health directory query: {e}"))?;
+        assert_eq!(hits.as_array().context("directory hits")?.len(), 1);
+        assert_eq!(hits[0]["id"], format!("{kind}/1"));
+        assert_eq!(hits[0]["details"]["sources"], json!(["test/1"]));
+        let mut docs = part["rows"].as_array().context("health rows")?.clone();
+        for row in &mut docs {
+            assert_eq!(
+                row["words"],
+                " etablissement du lac lake health lac 12 rue d ete montreal"
+            );
+            row["search_name"] = row["words"].clone();
+            row["geo_lat"] = row["lat"].clone();
+            row["geo_lon"] = row["lon"].clone();
+        }
+        let src = dir.join(format!("{kind}.jsonl"));
+        let shard = dir.join(kind);
+        write(&src, &docs)?;
+        rf_search::build(&src, &shard, &json!({}))?;
+        let result = call(
+            &open(&shard)?,
+            "search",
+            json!({"q":"lake ete montreal","geo":{"near":{"lat":45.5,"lon":-73.5},"sort":"distance"},"size":1}),
+        )?;
+        assert_eq!(result["results"][0]["id"], format!("{kind}/1"));
+        assert_eq!(
+            result["results"][0]["details"]["sources"],
+            json!(["test/1"])
+        );
+    }
+    Ok(())
+}

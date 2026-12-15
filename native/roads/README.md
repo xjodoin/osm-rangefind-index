@@ -74,31 +74,6 @@ ROAD_CACHE_DIR=private ../target/release/examples/build_roads new.osm.pbf update
 diff -qr clean update
 ```
 
-The optional compatibility tests use a separate Rangefind installation
-as an independent reader. Set `RF_READER` to its absolute checkout path
-or install the repository's development dependencies. These checks are
-separate from the production runtime.
-
-```sh
-node tests/reader.mjs monaco.osm.pbf
-```
-
-The Monaco check covers all modes, two shards, time buckets, checksums,
-geometry, overlays, portals and deterministic builds.
-
-For differential testing, use a Rangefind checkout that contains the
-reference benchmark. Set `RF_READER` to that checkout and choose a fresh
-output directory for the baseline.
-
-```sh
-node --expose-gc "$RF_READER/scripts/benchmark_native_indexer.mjs" monaco.osm.pbf baseline car
-PROFILES=car DIFF=1 node tests/compare.mjs baseline out 16
-```
-
-The differential test expects a reference tree containing `car.graph.bin` and `car/` from
-the earlier builder and a candidate tree containing `car/` from Rust.
-Omit `PROFILES` to compare all three modes. The test reports differences
-in route results and exits nonzero for review. For example, the earlier
-builder could shift lane signs and vehicle limits onto the wrong edges
-when splitting a centre turn lane. The Rust builder carries those fields
-with the source segment.
+The Rust suite covers shared and direct scans, topology, turn restrictions,
+portals and partition reuse. The workspace garbage-collection tests build
+a regional graph and verify reachability of native packs and portal ranges.

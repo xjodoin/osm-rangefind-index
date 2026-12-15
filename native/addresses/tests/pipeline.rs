@@ -29,9 +29,8 @@ fn as_json(path: &Path) -> Value {
 }
 
 #[test]
-fn restores_javascript_batch_journal_and_reproduces_civic_and_postal_output() -> Result<()> {
-    // Hashes computed by scripts/lib/address_sources.mjs (schema 3) and
-    // scripts/address_enrichment_worker.mjs for this two-province fixture.
+fn restores_schema_three_batch_journal_and_reproduces_civic_and_postal_output() -> Result<()> {
+    // Fixed hashes from the original schema 3 two-province fixture.
     let tmp = tempdir()?;
     let root = tmp.path();
     let dir = root.join("address-sources/openaddresses-global");

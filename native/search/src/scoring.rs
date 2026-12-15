@@ -1,5 +1,4 @@
-//! Frozen corpus statistics. Both the legacy and native pipelines read
-//! rfscoringstats-v1 and its sorted, independently compressed rfdf-v1 blocks.
+//! Frozen rfscoringstats-v1 statistics with sorted, independently compressed rfdf-v1 blocks.
 use super::{
     analysis::{Terms, FIELD_NAMES},
     binary::{compressed, Encode},

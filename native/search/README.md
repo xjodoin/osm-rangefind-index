@@ -3,7 +3,6 @@
 The Rust library consumes newline-delimited OSM place records. It recognizes
 plain text and gzip streams, including concatenated gzip members. It uses
 the Rangefind Rust analysis and authority libraries pinned in Cargo.toml.
-No JavaScript process is started by the builder.
 
 - `stats` creates a frozen scoring profile and its content-addressed document
   frequency table. Keep the two together.
@@ -43,29 +42,15 @@ The optional capsules pass uses scratch space for compressed display records.
 
 ## Verification
 
-Run these commands from this directory. The first two use Rust alone. The
-reader test needs the repository's npm dependencies and checks the published
-reader and the garbage collector against a temporary native shard and update.
+Run these commands from this directory. The integration test opens both
+flat and mixed-page shards with the pinned Rust reader. It checks
+autocomplete, addresses, facets, geographic ordering, preview and full
+hydration, and the results of a generation update.
 
 ```sh
-cargo test --release
-cargo clippy --all-targets -- -D warnings
-node tests/reader.mjs
-```
-
-With a compatible reader installed, run
-`RF_DOC_PAGE_SIZE=8 node tests/reader.mjs` for grouped storage, search,
-updates and garbage collection checks. The `build` and `update` examples
-read this environment variable for testing. Library callers use
-`config.docPageSize` directly.
-
-For a small corpus with a matching JavaScript reference shard, the following
-commands compare every posting and authority entry. Use identical input order
-and scoring settings. The differential test loads both dictionaries in memory.
-
-```sh
-cargo run --release --example build -- places.jsonl.gz target/check-shard
-node tests/parity.mjs path/to/reference-shard target/check-shard
+cargo test --release --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --release --locked -p osm-indexer --test reader
 ```
 
 ## Search storage and build benchmark
@@ -155,13 +140,13 @@ existing f64 tag, including for signed zero and overflow. Only tag 7
 updates the predictor. A generation update can retain unmarked older
 pages. Disabling deltas forces a full rebuild if any generation uses them.
 
-Example commands from this directory with compatible readers installed:
+Build a mixed-page shard from this directory.
 
 ```sh
 export RF_DOC_PAGE_SIZE=8 RF_ADAPTIVE_DOC_PAGES=true RF_MIXED_DOC_PAGES=true
 export RF_NUMERIC_DOC_DELTAS=true
 RF_OSM_DOCS=0 cargo run --release --locked --example build -- addresses.gz output
-node tests/reader.mjs
+cargo test --release --locked -p osm-indexer --test reader
 ```
 
 ### Local measurements
