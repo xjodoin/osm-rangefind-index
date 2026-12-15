@@ -359,14 +359,17 @@ console.log(await discovery.json());</code></pre>
     function render(status) {
       const { index, run, roadIndexes } = status;
       const badge = document.getElementById("phase-badge");
-      const visualPhase = run.state === "running" ? "running" : index.phase;
+      const state = run.status ?? run.state;
+      const visualPhase = state === "running" ? "running" : index.phase;
       badge.className = `badge ${visualPhase}`;
-      badge.textContent = run.state === "running" ? `Running · ${index.phase}` : index.phase;
+      badge.textContent = state === "running" ? `Running · ${index.phase}` : index.phase;
 
       setText("acquired", `${number.format(index.acquiredRegions)} / ${number.format(index.totalRegions)}`);
       setText("acquired-detail", `${index.acquisitionPercent}% of regional corpora`);
       setText("published", `${number.format(index.publishedShards)} / ${number.format(index.totalRegions)}`);
-      setText("published-detail", `${index.publicationPercent}% of target shards`);
+      setText("published-detail", index.refreshedShards == null
+        ? `${index.publicationPercent}% of target shards`
+        : `${index.refreshedShards} refreshed · ${index.uploadedShards} uploaded`);
       setMetric(
         "documents",
         compactNumber.format(index.publishedDocuments),
@@ -389,21 +392,23 @@ console.log(await discovery.json());</code></pre>
       setText("data-detail", index.latestDataAt ? "newest source represented" : "awaiting first corpus");
       setText("status-updated", formatDate(status.generatedAt, true));
 
-      const progress = index.phase === "acquiring" ? index.acquisitionPercent : index.publicationPercent;
+      const progress = index.refreshPercent ??
+        (index.phase === "acquiring" ? index.acquisitionPercent : index.publicationPercent);
       document.getElementById("progress").style.width = `${Math.max(0, Math.min(100, progress))}%`;
 
       const active = run.progress;
       const activeRegion = active?.regions?.length ? active.regions.join(", ") : active?.region;
       const activeLine = active
         ? ` · ${active.stage} ${number.format(active.completed)} / ${number.format(active.total)}${activeRegion ? ` · ${activeRegion}` : ""}`
-        : "";
-      const runLine = run.state === "running"
+        : run.currentRegion ? ` · ${run.currentRegion}` : "";
+      const runLine = state === "running"
         ? `Indexer started ${formatDate(run.startedAt, true)}${activeLine}${run.deadline ? ` · deadline ${formatDate(run.deadline, true)}` : ""}`
+        : run.finishedAt ? `Run ${state} · ${formatDate(run.finishedAt, true)}`
         : `Last successful run ${formatDate(run.lastSuccessfulAt, true)}`;
       setText("run-status", runLine);
 
       const error = document.getElementById("error");
-      if (run.state === "failed" && run.error) {
+      if (state === "failed" && run.error) {
         error.textContent = `Last run failed: ${run.error}`;
         error.style.display = "block";
       } else {

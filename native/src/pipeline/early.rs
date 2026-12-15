@@ -336,6 +336,22 @@ impl Workers<'_, '_> {
                             k,
                             drift,
                         )?;
+                        if published.is_some() {
+                            let bytes = prior
+                                .as_ref()
+                                .and_then(|pair| pair.1.bytes.as_deref())
+                                .context("missing verified root")?;
+                            let live: Value = serde_json::from_slice(bytes)?;
+                            let mut job = self.lock();
+                            let changed = job.db["rootPublishedAt"] != live["built_at"];
+                            status::streamed(&mut job.db, k, &live);
+                            if changed {
+                                job.last_status = None;
+                                if let Err(e) = job.write_status() {
+                                    eprintln!("status update after publishing {k} failed: {e:#}");
+                                }
+                            }
+                        }
                         self.retire_input(k, published)?;
                         self.finish(k)
                     };

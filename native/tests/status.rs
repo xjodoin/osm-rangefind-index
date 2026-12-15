@@ -10,9 +10,9 @@ fn status_renders_compact_and_accessible_counts() -> Result<()> {
     let page = tmp.path().join("status.html");
     let fixture = r#"<script>
     window.fetch = async () => ({ok:true,json:async()=>({
-      index:{phase:"ready",acquiredRegions:310,totalRegions:310,acquisitionPercent:100,
+      index:{phase:"building",refreshedShards:285,uploadedShards:286,refreshPercent:91,acquiredRegions:310,totalRegions:310,acquisitionPercent:100,
         publishedShards:310,publicationPercent:100,publishedDocuments:846996476},
-      run:{state:"idle"},
+      run:{status:"running",currentRegion:"utah"},
       roadIndexes:{enabled:true,catalogEntries:927,total:927,uploaded:927,unavailable:0}
     })});
     window.addEventListener("load", () => {
@@ -22,6 +22,9 @@ fn status_renders_compact_and_accessible_counts() -> Result<()> {
       const compact = new Intl.NumberFormat(undefined, {notation:"compact", maximumFractionDigits:1}).format(846996476);
       if (documents.textContent === compact && documents.title === exact &&
           documents.getAttribute("aria-label") === exact && roads.textContent === "927/927" &&
+          document.getElementById("progress").style.width === "91%" &&
+          document.getElementById("published-detail").textContent === "285 refreshed · 286 uploaded" &&
+          document.getElementById("run-status").textContent.includes("utah") &&
           roads.title === "927 of 927 road graphs") document.body.dataset.verified = "yes";
     });
     "#;

@@ -240,8 +240,13 @@ regions can wait in the queue during a run.
 Early builds require the published region order and a compatible frozen
 scoring baseline. The worker uploads content-addressed search packs to
 their final R2 keys, checkpoints `stagedFingerprint` and prunes local packs.
-The status file reports `index.stagedShards` separately from activated
-uploads. Garbage collection protects staged shard prefixes across pauses.
+In `status.json`, `index.uploadedShards` counts distinct verified uploads,
+including staged packs. `stagedShards` and `canonicalUploadedShards` show
+the individual checkpoints. `publishedShards` and `publicationPercent` describe
+available coverage, including older generations. `refreshedShards` and
+`refreshPercent` track the current refresh against the live root.
+`publishedDocuments` and `lastPublishedAt` follow each verified root switch.
+Garbage collection protects staged shard prefixes across pauses.
 On a compatible root without global text or suggestion routing, the
 worker publishes each verified single-generation region independently.
 It writes a versioned manifest pair and conditionally updates the two root

@@ -141,6 +141,13 @@ struct Options {
 }
 #[derive(clap::Subcommand, Debug)]
 enum Command {
+    /// Reconcile public status for an existing worker without taking the builder lock.
+    SyncStatus {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        page: bool,
+    },
     /// Encode the healthcare collector's JSON lines in a private staging directory.
     Health { inputs: PathBuf, output: PathBuf },
     /// Rebuild category aliases from retained native shard vocabularies.
@@ -254,6 +261,10 @@ impl Drop for Lock {
 fn main() -> Result<()> {
     let args = Options::parse();
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
+    if let Some(Command::SyncStatus { pid, page }) = &args.command {
+        ensure!(!args.no_upload, "sync-status requires upload");
+        return pipeline::status::sync(&args, *pid, *page);
+    }
     if let Some(Command::Health { inputs, output }) = &args.command {
         return health::build(inputs, output, std::io::stdin().lock());
     }

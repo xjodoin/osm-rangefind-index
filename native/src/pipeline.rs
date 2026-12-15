@@ -5,6 +5,7 @@ mod early;
 mod parallel;
 mod replication;
 mod resume;
+pub(crate) mod status;
 pub(crate) mod verify;
 use crate::{
     store::{Store, Tree},
@@ -192,6 +193,14 @@ fn retry<T>(mut request: impl FnMut() -> Result<T>, check: impl Fn() -> Result<(
     }
     unreachable!()
 }
+// The catalog repeats the basename within its directory. Keep the old
+// logical URL for cache identity so this URL migration does not invalidate
+// completed corpora, downloaded files or road graphs.
+fn geofabrik_url(source: &str) -> String {
+    let leaf = source.rsplit('/').next().unwrap();
+    format!("https://download.geofabrik.de/{source}/{leaf}-latest.osm.pbf")
+}
+
 struct Input {
     path: PathBuf,
     key: String,
@@ -227,7 +236,8 @@ impl Input {
             source.split('/').all(valid_id),
             "invalid source path {source}"
         );
-        let url = format!("https://download.geofabrik.de/{source}-latest.osm.pbf");
+        let logical = format!("https://download.geofabrik.de/{source}-latest.osm.pbf");
+        let url = geofabrik_url(source);
         let response = client
             .head(&url)
             .timeout(Duration::from_secs(45))
@@ -248,9 +258,11 @@ impl Input {
             "unversioned extract {url}"
         );
         Ok(Self {
-            key: digest(&json!([url, modified, size, read(ETAG)])),
+            key: digest(&json!([logical, modified, size, read(ETAG)])),
             modified,
-            url: Some(url),
+            // Use the exact extract that supplied the identity, even if
+            // the latest alias rolls over between HEAD and GET.
+            url: Some(response.url().to_string()),
             path: dir.join("source.osm.pbf"),
             size,
         })
@@ -428,40 +440,11 @@ impl Job<'_> {
         self.db["run"]["currentRegion"] = json!(current);
         self.db["run"]["updatedAt"] = json!(now());
         self.checkpoint()?;
-        let entries = &self.db["regions"];
-        let count = |k: &str| {
-            self.regions
-                .iter()
-                .filter(|r| entries[id(r)][k].is_string())
-                .count()
-        };
-        let total = self.regions.len();
-        let built = count("builtFingerprint");
-        let acquired = count("corpusKey");
-        let mut road_total = 0;
-        let mut road_built = 0;
-        let mut road_uploaded = 0;
-        let mut unavailable = 0;
-        for region in &self.regions {
-            if region["roadIndexes"] == false {
-                continue;
-            }
-            for profile in &self.profiles {
-                road_total += 1;
-                let road = &entries[id(region)]["roadIndexes"][profile];
-                unavailable += usize::from(road["unavailable"] == true);
-                road_built += usize::from(road["builtFingerprint"].is_string());
-                road_uploaded += usize::from(road["uploadedFingerprint"].is_string());
-            }
-        }
-        let published = self.db["publishedRoot"]["shards"].as_u64().unwrap_or(0);
-        let status = json!({"schemaVersion":1,"generatedAt":now(),"run":self.db["run"],
-   "index":{"phase":phase,"totalRegions":total,"acquiredRegions":acquired,"builtShards":built,"uploadedShards":count("uploadedFingerprint"),"stagedShards":count("stagedFingerprint"),"publishedShards":published,
-     "publishedDocuments":self.db["publishedRoot"]["documents"].as_u64().unwrap_or(0),
-     "acquisitionPercent":acquired*100/total,"publicationPercent":published*100/total as u64,"lastPublishedAt":self.db["rootPublishedAt"],
-     "nextPendingRegions":self.regions.iter().filter(|r|entries[id(r)]["corpusKey"].is_null()).take(10).map(id).collect::<Vec<_>>()},
-   "roadIndexes":{"enabled":!self.profiles.is_empty(),"profiles":self.profiles,"total":road_total,"built":road_built,"uploaded":road_uploaded,"unavailable":unavailable,"catalogEntries":self.db["roadCatalogPublishedCount"],"catalogPublishedAt":self.db["roadCatalogPublishedAt"]},
-   "endpoints":self.endpoints()});
+        self.write_status()
+    }
+
+    fn write_status(&mut self) -> Result<()> {
+        let status = status::render(&self.db, &self.regions, &self.profiles, self.endpoints());
         save(&self.root.join("status.json"), &status)?;
         if let Some(store) = &self.store {
             if self
@@ -573,6 +556,9 @@ impl Workers<'_, '_> {
             {
                 let mut job = self.lock();
                 let row = &mut job.db["regions"][k];
+                if row["builtFingerprint"].is_string() && row["builtCorpusKey"].is_null() {
+                    row["builtCorpusKey"] = row["corpusKey"].clone();
+                }
                 row["pending"] = json!(true);
                 row["corpusKey"] = json!(key);
                 row["docs"] = summary["docs"].clone();
@@ -676,7 +662,7 @@ impl Job<'_> {
                 );
                 let mut src = json!({"dataVersion":row["dataVersion"]});
                 if let Some(g) = r["geofabrik"].as_str() {
-                    src["url"] = json!(format!("https://download.geofabrik.de/{g}-latest.osm.pbf"));
+                    src["url"] = json!(geofabrik_url(g));
                 }
                 let mut v = json!({"region":k,"profile":profile,"base":format!("routes/{profile}/{k}/"),"bbox":r["bbox"],"manifest":row["manifest"],"portals":row["manifest"]["portals"],"source":src,"neighbors":row["neighbors"].as_array().into_iter().flatten().map(id).collect::<Vec<_>>()});
                 for f in ["groups", "countryCodes", "subdivisionCodes"] {
@@ -899,8 +885,7 @@ impl Workers<'_, '_> {
             config["scoringStats"] = json!(stats);
             config["meta"] = json!({"generator":"osm-rangefind-index-rust","generated_by":self.lock().config["publisher"],"region":k,"data_version":entry["pbfLastModified"]});
             if let Some(g) = region["geofabrik"].as_str() {
-                config["meta"]["source_url"] =
-                    json!(format!("https://download.geofabrik.de/{g}-latest.osm.pbf"));
+                config["meta"]["source_url"] = json!(geofabrik_url(g));
             }
             for opt in ["maxGenerations", "maxDeletedRatio", "maxDeltaRatio"] {
                 config[opt] = self.lock().config[opt].clone();
@@ -951,6 +936,7 @@ impl Workers<'_, '_> {
                 })?;
             let mut job = self.lock();
             let entry = &mut job.db["regions"][k];
+            entry["builtCorpusKey"] = entry["corpusKey"].clone();
             entry["builtFingerprint"] = json!(identity);
             entry["schema"] = json!(schema);
             entry["cleaned"] = json!(
@@ -1163,6 +1149,7 @@ impl Job<'_> {
                         && a["built_at"] == b["built_at"],
                     "inconsistent remote root pair"
                 );
+                status::observe(&mut self.db, &b, &self.root)?;
             }
             Some(pair)
         } else {
@@ -1406,9 +1393,7 @@ impl Job<'_> {
             }
             self.check()?;
             store.root(serde_json::to_vec(&root)?, pair)?;
-            self.db["publishedRoot"] =
-                json!({"shards":ids.len(),"documents":root["total"],"regionIds":ids});
-            self.db["rootPublishedAt"] = json!(now());
+            status::observe(&mut self.db, &root, &self.root)?;
             self.checkpoint()?;
         }
         for name in ["manifest.json", "manifest.min.json"] {
@@ -1676,6 +1661,16 @@ pub fn run(args: &Options) -> Result<()> {
 mod tests {
     use super::*;
     use flate2::{write::GzEncoder, Compression};
+
+    #[test]
+    fn catalog_urls_include_the_region_directory() {
+        assert_eq!(geofabrik_url("north-america/us/us-virgin-islands"),
+            "https://download.geofabrik.de/north-america/us/us-virgin-islands/us-virgin-islands-latest.osm.pbf");
+        assert_eq!(
+            geofabrik_url("europe/croatia"),
+            "https://download.geofabrik.de/europe/croatia/croatia-latest.osm.pbf"
+        );
+    }
 
     #[test]
     fn staging_failure_keeps_previous_output() -> Result<()> {
