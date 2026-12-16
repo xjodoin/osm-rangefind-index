@@ -218,6 +218,9 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         content_defined,
     )?;
     stage.close()?;
+    if requires_compact_reader(&manifest) {
+        manifest["min_rangefind_version"] = json!(COMPACT_READER);
+    }
     let mut full = manifest.clone();
     // The object collector cannot inspect transitive references inside
     // compressed directories. Keep an exhaustive immutable inventory in
@@ -290,4 +293,20 @@ pub fn enable_compact_search(config: &mut Value) {
             config[flag] = json!(true);
         }
     }
+}
+
+/// The minimum is a property of the serialized layout, not the writer build.
+/// Recognize unmarked compact bases written before this field was introduced.
+pub const COMPACT_READER: &str = "1.3.0";
+
+pub fn requires_compact_reader(manifest: &Value) -> bool {
+    let pages = &manifest["docs"]["pages"];
+    manifest["min_rangefind_version"] == COMPACT_READER
+        || manifest["features"]["adaptiveBitmapsV2"] == true
+        || matches!(
+            pages["encoding"].as_str(),
+            Some("rfdocpagecols-v2" | "rfdocpagecols-v3")
+        )
+        || pages["compression"] == "gzip-or-zstd-v2"
+        || pages["pointers"]["order"] == "hilbert-96-v2"
 }

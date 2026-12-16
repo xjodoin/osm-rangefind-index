@@ -1167,10 +1167,12 @@ impl Job<'_> {
         let mut total = 0u64;
         let mut first = Value::Null;
         let mut shared_key = None;
+        let mut compact_shard = false;
         let mut facets = None;
         for (r, path) in self.regions.iter().zip(paths) {
             let k = id(r);
             let m = read(&path.join("manifest.min.json"))?;
+            compact_shard |= rf_search::requires_compact_reader(&m);
             intersect_facets(&mut facets, path, &m)?;
             if k == "united-kingdom"
                 && shared::pinned(shared::CHILD, &m["generations"][0])?.is_some()
@@ -1288,6 +1290,9 @@ impl Job<'_> {
         root.as_object_mut()
             .unwrap()
             .extend(blocks.as_object().context("bad routing cache")?.clone());
+        if compact_shard || (compact_prefixes && root["suggest_routing"].is_object()) {
+            root["min_rangefind_version"] = json!(rf_search::COMPACT_READER);
+        }
         Ok(root)
     }
     fn execute(&mut self) -> Result<()> {
@@ -1916,7 +1921,7 @@ mod tests {
         ];
         let mut job = Job {
             args: &args,
-            config: json!({}),
+            config: json!({"compactSearchV3":true}),
             regions: regions.clone(),
             profiles: vec![],
             root: args.work.join("public"),
@@ -1977,6 +1982,7 @@ mod tests {
         job.args = &finalize;
         job.execute()?;
         let root = read(&job.root.join("manifest.min.json"))?;
+        assert_eq!(root["min_rangefind_version"], "1.3.0");
         assert_eq!(root["total"], 20);
         assert_eq!(root["shards"][0]["id"], "west");
         assert_eq!(root["shards"][1]["id"], "east");

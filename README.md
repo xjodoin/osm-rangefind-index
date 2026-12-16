@@ -17,7 +17,7 @@ redirects logs before handing control to the executable.
 ## Setup
 
 Build with stable Rust and a C toolchain for bundled SQLite and libdeflate.
-The lockfile pins the Rangefind 1.3.0 Rust reader and analysis code.
+The lockfile pins the Rangefind 1.4.0 Rust reader and analysis code.
 
 ```sh
 cargo build --locked --release --manifest-path native/Cargo.toml
@@ -280,6 +280,8 @@ dictionary within each page. The map reads previews first and loads
 details on selection. Full records remain the reader default. Scattered
 full reads can cost more. The [benchmarks](native/search/BENCHMARKS.md)
 include both access patterns. Regions with spatial capsules keep dense records.
+
+New compact manifests declare `min_rangefind_version` as `1.3.0`. Rangefind 1.4.0 and later check this field before reading the root or a regional index and report the required upgrade. Unmarked indexes keep their previous behavior.
 
 **Upgrade browser, mobile and native readers to Rangefind 1.3.0 before
 publishing new search data.** The checked-in configuration enables

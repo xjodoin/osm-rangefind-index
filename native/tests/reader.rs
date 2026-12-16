@@ -97,6 +97,10 @@ fn search_and_update() -> Result<()> {
             assert_eq!(m["docs"]["pages"]["encoding"], "rfdocpagecols-v3");
             assert_eq!(m["docs"]["pages"]["compression"], "gzip-or-zstd-v2");
         }
+        assert_eq!(
+            m["min_rangefind_version"].as_str(),
+            compact.then_some("1.3.0")
+        );
         assert_eq!(m["meta"]["region"], "example");
         assert_eq!(m["geo"]["fields"]["location"]["levels"], 2);
         assert_eq!(m["features"]["geoCategoryCells"], true);
@@ -166,6 +170,13 @@ fn search_and_update() -> Result<()> {
             rf_search::enable_compact_search(&mut config);
         }
         rf_search::update(&base, &path("old"), &path("fresh"), &updated, &config)?;
+        for file in ["manifest.min.json", "manifest.json"] {
+            let manifest: Value = serde_json::from_slice(&fs::read(updated.join(file))?)?;
+            assert_eq!(
+                manifest["min_rangefind_version"].as_str(),
+                upgrade.then_some("1.3.0")
+            );
+        }
         let reader = open(&updated)?;
         let search = |q: &str| call(&reader, "search", json!({"q":q}));
         let changed = search("bistro bleu")?;

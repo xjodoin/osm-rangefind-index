@@ -282,7 +282,7 @@ RF_V2="$flags,zstdPagesV2,spatialPagesV2" target/release/examples/build "$CORPUS
 ```
 
 Use the matching Rangefind checkout's `scripts/format-bench` to compare
-the resulting directories. The native workspace pins the 1.3.0 reader.
+the resulting directories. The native workspace pins the 1.4.0 reader.
 Run `cargo test --release --locked --test reader --test spatial` to check
 legacy, compact, mixed-generation and spatial hydration. The scheduled
 pipeline calls `enable_compact_search` for new writes when the top-level

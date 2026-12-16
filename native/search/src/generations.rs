@@ -530,6 +530,9 @@ pub fn try_update(
         merge_types(&base, &new, &sidecars)?;
         fs::remove_dir_all(new)?;
         let mut m = json!({"version":1,"engine":"rangefind","features":{"generations":true},"generations":gens,"total":alive});
+        if crate::requires_compact_reader(&root) || crate::requires_compact_reader(&delta) {
+            m["min_rangefind_version"] = json!(crate::COMPACT_READER);
+        }
         // Federation reads the public schema from each shard root. Do not
         // copy pack references or expose shortcuts unsupported by a child.
         for name in [
