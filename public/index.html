@@ -3,8 +3,33 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Status and usage guide for the public Rangefind OpenStreetMap index.">
-  <title>Rangefind OpenStreetMap Index</title>
+  <meta name="description" content="Search OpenStreetMap places and addresses without an API key. Check published shards, data freshness and road graph coverage.">
+  <meta name="referrer" content="strict-origin">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Dataset",
+      "name": "Rangefind OpenStreetMap Index",
+      "description": "A public static index of OpenStreetMap places and addresses, searchable with Rangefind over HTTP byte ranges.",
+      "creator": {"@type":"Organization","name":"Rangefind","url":"https://rangefind.dev/"},
+      "isBasedOn": "https://www.openstreetmap.org/",
+      "url": "https://osm.rangefind.dev/",
+      "license": "https://opendatacommons.org/licenses/odbl/1-0/",
+      "isAccessibleForFree": true
+    }
+  </script>
+  <script type="module">
+    if (location.origin === "https://osm.rangefind.dev" && location.href === location.origin + "/") {
+      const tag = document.createElement("script");
+      tag.src = "https://www.googletagmanager.com/gtag/js?id=G-YXQZVK0FK0";
+      window.dataLayer = window.dataLayer || [];
+      function gtag() { window.dataLayer.push(arguments); }
+      gtag("js", new Date());
+      gtag("config", "G-YXQZVK0FK0", {page_referrer: "", allow_google_signals: false});
+      document.head.append(tag);
+    }
+  </script>
+  <title>OpenStreetMap search index and routing coverage · Rangefind</title>
   <meta name="theme-color" content="#14161d">
   <link rel="canonical" href="https://osm.rangefind.dev/">
   <link rel="service-desc" href=".well-known/rangefind.json" type="application/json">
@@ -204,7 +229,7 @@
     <div class="index-hero__inner">
       <div>
         <span class="eyebrow">GET shards/monaco/manifest.min.json → range requests</span>
-        <h1>OpenStreetMap, ready for range search.</h1>
+        <h1>OpenStreetMap search and routing indexes</h1>
         <p class="index-hero__lede">A browser-native, geographically sharded <strong>Rangefind index</strong> built from Geofabrik extracts and served as plain files from Cloudflare R2.</p>
         <div class="hero__actions">
           <a class="button button--marker" href="https://rangefind.dev/docs/geo-search/">Geo search docs</a>
@@ -214,7 +239,7 @@
       <div class="index-hero__aside" aria-live="polite">
         <span class="eyebrow">status.json</span>
         <div id="phase-badge" class="badge">Loading</div>
-        <p>This public index is updated by the Ubuntu indexing process. The status below refreshes every 30 seconds.</p>
+        <p>The counters refresh every 30 seconds. Published documents are available to search while the next update builds.</p>
         <div class="range-track range-track--static" aria-hidden="true">
           <span class="range-track__span" style="left:2%;width:5%"></span>
           <span class="range-track__span" style="left:31%;width:11%"></span>
@@ -227,8 +252,12 @@
 
   <main id="main">
     <section class="section status-section">
+      <p>Start with <a href="https://rangefind.dev/docs/">Rangefind 1.x setup</a>,
+        <a href="https://rangefind.dev/google-geocoding-api-alternative/">forward and reverse geocoding</a>
+        or a <a href="https://rangefind.dev/google-distance-matrix-api-alternative/">travel time matrix</a>.</p>
       <span class="eyebrow">status.json → live publication state</span>
       <h2>Index status</h2>
+      <p id="snapshot">See the <a href="status.json">latest published counts</a>.</p>
       <p>The root manifest only advances after every selected shard is safely uploaded, so clients always see a consistent searchable snapshot.</p>
       <div class="status-panel" aria-live="polite">
         <div class="metrics">

@@ -1564,9 +1564,6 @@ impl Job<'_> {
                 }
             }
             store.send(discovery_path, serde_json::to_vec(&discovery)?)?;
-            if Path::new("public/index.html").exists() {
-                store.send("index.html", fs::read("public/index.html")?)?;
-            }
             self.check()?;
             store.root(serde_json::to_vec(&root)?, pair)?;
             status::observe(&mut self.db, &root, &self.root)?;
@@ -1576,10 +1573,16 @@ impl Job<'_> {
             save(&self.root.join(name), &root)?;
         }
         if Path::new("public/index.html").is_file() {
-            bytes(
-                &self.root.join("index.html"),
-                &fs::read("public/index.html")?,
-            )?;
+            let snapshot = json!({"index": {
+                "lastPublishedAt": root["built_at"],
+                "publishedDocuments": root["total"],
+                "publishedShards": root["shards"].as_array().context("missing shards")?.len()
+            }});
+            let page = status::render_page(&snapshot)?;
+            bytes(&self.root.join("index.html"), &page)?;
+            if let Some(store) = &self.store {
+                store.send("index.html", page)?;
+            }
         }
         let inventory = read(&self.work.join("routing.json"))?;
         let current: HashSet<String> = serde_json::from_value(inventory["files"].clone())?;

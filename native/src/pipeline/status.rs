@@ -199,7 +199,7 @@ pub(crate) fn sync(args: &Options, pid: u32, page: bool) -> Result<()> {
     store.commit("status.json", serde_json::to_vec(&status)?, before)?;
     if page {
         let old = store.previous("index.html")?;
-        store.commit("index.html", fs::read("public/index.html")?, old)?;
+        store.commit("index.html", render_page(&status)?, old)?;
     }
     println!(
         "{} uploaded, {} refreshed, {} documents",
@@ -279,4 +279,42 @@ mod tests {
         assert_eq!(status["index"]["uploadedShards"], 1);
         assert_eq!(status["index"]["refreshPercent"], 100);
     }
+}
+
+// Keep the dated publication snapshot separate from the browser's live progress.
+pub(super) fn render_page(status: &Value) -> Result<Vec<u8>> {
+    let html = fs::read_to_string("public/index.html")?;
+    Ok(with_snapshot(&html, status).into_bytes())
+}
+
+fn with_snapshot(html: &str, status: &Value) -> String {
+    let index = &status["index"];
+    let Some(date) = index["lastPublishedAt"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    else {
+        return html.to_owned();
+    };
+    let (Some(count), Some(shards)) = (
+        index["publishedDocuments"].as_u64(),
+        index["publishedShards"].as_u64(),
+    ) else {
+        return html.to_owned();
+    };
+    html.replace(
+        r#"<p id="snapshot">"#,
+        &format!(
+            r#"<p id="snapshot">Published {} UTC · {count} documents across {shards} shards. "#,
+            date.to_utc().format("%Y-%m-%d %H:%M")
+        ),
+    )
+}
+
+#[test]
+fn snapshot_uses_published_counts_only() {
+    let html = include_str!("../../../public/index.html");
+    assert_eq!(with_snapshot(html, &json!({})), html);
+    let status = json!({"index":{"publishedDocuments":123,"publishedShards":2,"uploadedShards":9,"lastPublishedAt":"2026-12-15T23:00:00-05:00"}});
+    assert!(with_snapshot(html, &status)
+        .contains("Published 2026-12-16 04:00 UTC · 123 documents across 2 shards"));
 }
