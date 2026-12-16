@@ -182,14 +182,23 @@ impl PartitionCache {
     /// Secondary use of spare capacity. Shortcuts can always evict these
     /// members, never the reverse. Input is the entire finalized RFRC/RFRP
     /// body, including absolute node offsets and dictionary identifiers.
-    pub(crate) fn gzip(&mut self, c: &mut Compressor, raw: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn gzip(
+        &mut self,
+        c: &mut Compressor,
+        dense: &mut Option<Compressor>,
+        raw: &[u8],
+    ) -> Result<Vec<u8>> {
         let Some(codec) =
             option_env!("RF_ROADS_GZIP_CODEC").filter(|_| raw.len() <= MAX_CELL_BYTES)
         else {
-            return crate::encode::gzip(c, raw);
+            return crate::encode::compress_cell(c, dense, raw);
         };
         let key = Sha256::new()
-            .chain_update(b"roads/gzip/9/")
+            .chain_update(if dense.is_some() {
+                "roads/gzip/9+10-v1/"
+            } else {
+                "roads/gzip/9/"
+            })
             .chain_update(codec)
             .chain_update(raw)
             .finalize()
@@ -205,7 +214,7 @@ impl PartitionCache {
                 return Ok(entry.to_vec());
             }
         }
-        let data = crate::encode::gzip(c, raw)?;
+        let data = crate::encode::compress_cell(c, dense, raw)?;
         if data.len() <= MAX_CELL_BYTES {
             self.next.retain(key, &data, self.budget, 0)
         }

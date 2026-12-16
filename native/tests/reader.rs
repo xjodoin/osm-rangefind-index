@@ -72,13 +72,14 @@ fn search_and_update() -> Result<()> {
     fresh[1]["search_name"] = json!("Bistro Bleu");
     fresh.push(json!({"name":"Townsville","search_name":"Townsville","id":"node/new","category":"place","type":"city"}));
     write(&path("fresh"), &fresh)?;
-    for mixed in [false, true] {
-        let base = path(if mixed { "mixed" } else { "flat" });
-        let updated = path(if mixed {
-            "updated-mixed"
-        } else {
-            "updated-flat"
-        });
+    for (layout, mixed, compact, upgrade) in [
+        ("flat", false, false, false),
+        ("mixed", true, false, false),
+        ("upgrade", true, false, true),
+        ("compact", true, true, true),
+    ] {
+        let base = path(layout);
+        let updated = path(&format!("updated-{layout}"));
         let mut config = json!({"meta":{"region":"example"},"scoringStats":path("scoring.json"),"overrides":{"geoLeafSize":32,"geoCapsules":!mixed}});
         if mixed {
             config["docPageSize"] = json!(8);
@@ -87,7 +88,15 @@ fn search_and_update() -> Result<()> {
             config["numericDocDeltas"] = json!(true);
             config["osmDocs"] = json!(1003);
         }
+        if compact {
+            rf_search::enable_compact_search(&mut config);
+        }
         let m = rf_search::build(&path("old"), &base, &config)?;
+        if compact {
+            assert_eq!(m["features"]["adaptivePostings"], true);
+            assert_eq!(m["docs"]["pages"]["encoding"], "rfdocpagecols-v3");
+            assert_eq!(m["docs"]["pages"]["compression"], "gzip-or-zstd-v2");
+        }
         assert_eq!(m["meta"]["region"], "example");
         assert_eq!(m["geo"]["fields"]["location"]["levels"], 2);
         assert_eq!(m["features"]["geoCategoryCells"], true);
@@ -153,6 +162,9 @@ fn search_and_update() -> Result<()> {
             json!({"q":"cafe","lat":45.5,"lon":-73.5,"limit":3}),
         )?;
         assert_eq!(osm["results"][0]["id"], "node/2");
+        if upgrade {
+            rf_search::enable_compact_search(&mut config);
+        }
         rf_search::update(&base, &path("old"), &path("fresh"), &updated, &config)?;
         let reader = open(&updated)?;
         let search = |q: &str| call(&reader, "search", json!({"q":q}));

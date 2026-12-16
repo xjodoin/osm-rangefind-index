@@ -369,7 +369,8 @@ fn base_ready(
         }
         // A pruned index may only be reused when the caller has verified
         // all immutable objects still exist in the target object store.
-        if !crate::docs::reusable(&child, &min["docs"], config, remote)
+        if (min["features"]["adaptiveBitmapsV2"] == true && config["adaptiveBitmapsV2"] != true)
+            || !crate::docs::reusable(&child, &min["docs"], config, remote)
             || (!remote && !child.join("terms/packs").is_dir())
         {
             return Ok(false);

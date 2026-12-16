@@ -112,7 +112,8 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
     let mut authority = runs::Runs::new(stage.path().join("authority"))?;
     let mut docs = docs::Docs::new(output, config)?;
     let keep_aliases = docs::adaptive(config);
-    let mut columns = docs::Columns::new(output, stage.path())?;
+    let content_defined = config["contentDefinedPacks"] == true;
+    let mut columns = docs::Columns::new(output, stage.path(), content_defined)?;
     let mut filters = filters::Filters::new();
     let mut points = geo::Points::default();
     let scoring = scoring::Scoring::new(input, config)?;
@@ -181,7 +182,7 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         manifest["features"]["denseDocPointers"] = json!(false);
     }
     columns.finish(output, &mut manifest)?;
-    filters.publish(output, &mut manifest)?;
+    filters.publish(output, &mut manifest, config["adaptiveBitmapsV2"] == true)?;
     let size = config["overrides"]["geoLeafSize"].as_u64().unwrap_or(512) as usize;
     let capsules = config["overrides"]["geoCapsules"]
         .as_bool()
@@ -198,12 +199,23 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         ["category_cells"]
         .as_array()
         .is_some_and(|a| !a.is_empty()));
-    postings::terms(output, postings, scoring, &filters, &mut manifest)?;
+    if config["adaptivePostings"] == true {
+        manifest["features"]["adaptivePostings"] = json!(true);
+    }
+    postings::terms(
+        output,
+        postings,
+        scoring,
+        &filters,
+        &mut manifest,
+        content_defined,
+    )?;
     postings::authority(
         output,
         authority,
         &mut manifest,
         config["compactSuggestions"] == true || config["mixedDocPages"] == true,
+        content_defined,
     )?;
     stage.close()?;
     let mut full = manifest.clone();
@@ -233,6 +245,27 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
                 *name = format!("{rel}/{name}");
             }
         }
+        // Content keys do not sort by ordinal. Preserve source order for
+        // reader-visible tables, including any repeated object references.
+        if content_defined {
+            let table = match group {
+                "postingBlocks" => &manifest["object_store"]["pack_table"][group],
+                "docs" => &manifest["docs"]["pointers"]["pack_table"],
+                "docPages" => &manifest["docs"]["pages"]["pointers"]["pack_table"],
+                "docExtras" => &manifest["docs"]["extras"]["pointers"]["pack_table"],
+                "terms" => &manifest["directory"]["pack_table"],
+                "authority" => &manifest["authority"]["directory"]["pack_table"],
+                _ => &Value::Null,
+            };
+            if let Some(ordered) = table.as_array() {
+                let mut inventory = ordered.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                inventory.sort_unstable();
+                inventory.dedup();
+                ensure!(entries == inventory, "inconsistent {group} pack table");
+                full["object_store"]["pack_table"][group] = table.clone();
+                continue;
+            }
+        }
         full["object_store"]["pack_table"][group] = json!(entries);
     }
     fs::write(output.join("manifest.json"), serde_json::to_vec(&full)?)?;
@@ -241,4 +274,20 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         serde_json::to_vec(&manifest)?,
     )?;
     Ok(manifest)
+}
+
+/// Use the Rangefind 1.3 storage policy for newly encoded data only.
+/// Existing regional checkpoints and shared bases remain valid.
+pub fn enable_compact_search(config: &mut Value) {
+    for flag in [
+        "adaptivePostings",
+        "adaptiveBitmapsV2",
+        "streetPagesV3",
+        "zstdPagesV2",
+        "contentDefinedPacks",
+    ] {
+        if config[flag].is_null() {
+            config[flag] = json!(true);
+        }
+    }
 }

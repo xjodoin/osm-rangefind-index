@@ -17,7 +17,7 @@ redirects logs before handing control to the executable.
 ## Setup
 
 Build with stable Rust and a C toolchain for bundled SQLite and libdeflate.
-The lockfile pins the Rangefind Rust reader and analysis code.
+The lockfile pins the Rangefind 1.3.0 Rust reader and analysis code.
 
 ```sh
 cargo build --locked --release --manifest-path native/Cargo.toml
@@ -281,11 +281,20 @@ details on selection. Full records remain the reader default. Scattered
 full reads can cost more. The [benchmarks](native/search/BENCHMARKS.md)
 include both access patterns. Regions with spatial capsules keep dense records.
 
-Upgrade JS, Rust and WASM clients to Rangefind commit `4440ead` or a
-compatible release before enabling the current writer. New mixed pages use
-[lossless numeric deltas](native/search/README.md). The reader at `524ee46`
-handles the original mixed pages but cannot read this extension. Readers
-with delta support accept both versions.
+**Upgrade browser, mobile and native readers to Rangefind 1.3.0 before
+publishing new search data.** The checked-in configuration enables
+`compactSearchV3` for future regional writes and `autocompleteFstV2` for
+the next global suggestions rebuild. A 1.2.0 client can open a manifest but
+fail on its first query with `Unsupported Rangefind doc page encoding
+rfdocpagecols-v3.` Update the library and serve matching Wasm assets.
+
+The format switches sit outside the regional corpus identity. Completed
+shards keep their checkpoints. A new generation may use the compact format
+with an older base. The next full rebuild converts the base. Disabling
+these settings affects future writes only. Retain the 1.3 reader until all
+published compact objects have been replaced or rolled back. See the
+[page formats](native/search/README.md) and [autocomplete layout](native/src/routing/README.md).
+
 Existing staged shards can finish without reindexing. New native uploads
 keep ordinal ID maps on the worker for incremental joins and mark them
 with `local_id_map`. Keep these files with their checkpoints. Offline builds

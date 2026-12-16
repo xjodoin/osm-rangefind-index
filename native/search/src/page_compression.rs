@@ -9,7 +9,9 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-type Job = (Vec<Vec<u8>>, Sender<Batch>);
+const DICT: &[u8] = include_bytes!("rfpc-v2.dict");
+const DICT_ID: &str = "837bb392468d0d9864202426";
+type Job = (Vec<Vec<u8>>, Sender<Result<Batch>>);
 pub type Batch = Vec<(usize, Vec<u8>)>;
 const BATCH_BYTES: usize = 256 * 1024;
 const BATCH_PAGES: usize = 128;
@@ -20,12 +22,14 @@ pub struct Pool {
     next: usize,
     pending: Vec<Vec<u8>>,
     size: usize,
-    results: VecDeque<Receiver<Batch>>,
+    results: VecDeque<Receiver<Result<Batch>>>,
+    zstd: bool,
 }
 impl Pool {
-    pub fn new(workers: usize) -> Result<Self> {
+    pub fn new(workers: usize, zstd: bool) -> Result<Self> {
         let mut pool = Self {
             workers: vec![],
+            zstd,
             threads: vec![],
             next: 0,
             pending: vec![],
@@ -37,10 +41,24 @@ impl Pool {
             let thread = thread::Builder::new()
                 .name("rf-docpage".into())
                 .spawn(move || {
+                    let mut codec = None;
                     while let Ok((pages, reply)) = rx.recv() {
                         let batch = pages
                             .into_iter()
-                            .map(|page| (page.len(), compressed(&page)))
+                            .map(|page| -> Result<_> {
+                                let mut body = compressed(&page);
+                                if zstd {
+                                    if codec.is_none() {
+                                        codec =
+                                            Some(zstd::bulk::Compressor::with_dictionary(6, DICT)?);
+                                    }
+                                    let frame = codec.as_mut().unwrap().compress(&page)?;
+                                    if frame.len() < body.len() {
+                                        body = frame;
+                                    }
+                                }
+                                Ok((page.len(), body))
+                            })
                             .collect();
                         if reply.send(batch).is_err() {
                             break;
@@ -63,6 +81,9 @@ impl Pool {
         }
         Ok(None)
     }
+    pub fn dictionary(&self) -> Option<&'static str> {
+        self.zstd.then_some(DICT_ID)
+    }
     fn dispatch(&mut self) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
@@ -79,7 +100,7 @@ impl Pool {
     fn take(&mut self) -> Result<Option<Batch>> {
         self.results
             .pop_front()
-            .map(|reply| reply.recv().context("page compressor stopped"))
+            .map(|reply| reply.recv().context("page compressor stopped")?)
             .transpose()
     }
     pub fn drain(&mut self) -> Result<Option<Batch>> {

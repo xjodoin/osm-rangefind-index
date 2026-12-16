@@ -15,6 +15,8 @@ use std::{
     path::Path,
 };
 
+mod adaptive;
+
 const BASE: usize = 3;
 const MAX: usize = 10;
 const TARGET: usize = 192 * 1024;
@@ -36,6 +38,30 @@ struct Record {
     data: Vec<u8>,
     rank: usize,
     count: usize,
+    partition_bytes: usize,
+}
+// Typo lookup probes a bounded number of prefix buckets. The contents of
+// each bucket must remain identical regardless of the physical block codec
+// or pack boundaries. Account for the original pair-varint representation
+// and its fixed-size packs without allocating or writing a second stream.
+#[derive(Default)]
+struct Partition {
+    ordinal: usize,
+    used: usize,
+}
+fn width(n: usize) -> usize {
+    (usize::BITS - n.leading_zeros()).max(1).div_ceil(7) as usize
+}
+impl Partition {
+    fn advance(&mut self, len: usize, raw: usize) -> usize {
+        if self.used + len > crate::binary::DEFAULT_PACK_LIMIT {
+            self.ordinal += 1;
+            self.used = 0;
+        }
+        let size = width(self.ordinal) + width(self.used) + width(len) + width(raw);
+        self.used += len;
+        size
+    }
 }
 impl Record {
     fn term(
@@ -44,23 +70,41 @@ impl Record {
         idf: f64,
         packs: &mut Packs,
         filters: &Filters,
+        adaptive: bool,
+        layout: &mut Partition,
     ) -> Result<Self> {
         let mut data = vec![];
         let mut header = vec![];
         let external = rows.len() > 2048;
+        let mut impacts = Vec::new();
+        let (mut original, mut actual, mut raw_offset) = (0, 0, 0);
         let mut offset = 0;
         header.seq(&[BLOCK, rows.len().div_ceil(BLOCK), external as usize]);
         for group in rows.chunks(BLOCK) {
+            impacts.clear();
             let mut bytes = Vec::with_capacity(6 * group.len());
             let (mut max, mut best) = (0, 0);
             for &(doc, score) in group {
                 let impact = ((score as f64 * idf / 10.).round() as usize).max(1);
                 bytes.seq(&[doc as usize, impact]);
+                if adaptive {
+                    impacts.push((doc, impact));
+                }
                 if impact > max {
                     max = impact;
                     best = doc as usize;
                 }
             }
+            let mut compressed = external.then(|| crate::binary::compressed(&bytes));
+            original += width(raw_offset);
+            actual += width(offset);
+            raw_offset += bytes.len();
+            if let Some(ref gzip) = compressed {
+                original += layout.advance(gzip.len(), bytes.len());
+            } else {
+                original += bytes.len();
+            }
+            let codec = adaptive::select(&impacts, &mut bytes, compressed.as_mut());
             header.seq(&[
                 offset,
                 group.len(),
@@ -68,19 +112,23 @@ impl Record {
                 best,
                 group[0].0 as usize,
                 group.last().unwrap().0 as usize,
-                0,
+                codec,
             ]);
             filters.summary(group.iter().map(|r| r.0), &mut header);
             offset += bytes.len();
-            if external {
-                packs.append(&bytes)?.encode(&mut header, false);
+            if let Some(gzip) = compressed {
+                let ptr = packs.append_compressed(&gzip, bytes.len())?;
+                actual += width(ptr.pack) + width(ptr.start) + width(ptr.len) + width(ptr.raw);
+                ptr.encode(&mut header, false);
             } else {
+                actual += bytes.len();
                 data.append(&mut bytes);
             }
             header.var(0);
         }
         header.seq(&[0, 0, 0]);
         Ok(Self {
+            partition_bytes: header.len() + data.len() + original - actual,
             key,
             header,
             data,
@@ -110,6 +158,7 @@ impl Record {
             header.seq(&[doc as usize, weight as usize]);
         }
         Self {
+            partition_bytes: header.len(),
             key,
             header,
             data: vec![],
@@ -130,10 +179,10 @@ struct Buckets {
     lexicon_shards: usize,
 }
 impl Buckets {
-    fn new(dir: &Path, authority: bool) -> Result<Self> {
+    fn new(dir: &Path, authority: bool, content_defined: bool) -> Result<Self> {
         let path = dir.join(if authority { "authority" } else { "terms" });
         Ok(Self {
-            directory: Directory::new(path)?,
+            directory: Directory::new(path)?.content_defined(content_defined),
             authority,
             records: vec![],
             bytes: 0,
@@ -157,7 +206,7 @@ impl Buckets {
             self.splits.pop();
         }
         self.depth = BASE + self.splits.len();
-        self.bytes += record.key.len() + record.header.len() + record.data.len() + 16;
+        self.bytes += record.key.len() + record.partition_bytes + 16;
         self.records.push(record);
         if self.bytes > TARGET && self.depth < MAX && self.records.len() > 1 {
             self.splits
@@ -217,13 +266,15 @@ pub fn terms(
     mut scoring: Scoring,
     filters: &Filters,
     manifest: &mut Value,
+    content_defined: bool,
 ) -> Result<()> {
-    let mut blocks = Packs::new(dir.join("terms/block-packs"))?;
+    let mut layout = Partition::default();
+    let mut blocks = Packs::new(dir.join("terms/block-packs"))?.content_defined(content_defined);
     let mut vocab = GzEncoder::new(
         BufWriter::new(File::create(dir.join("_build/terms.jsonl.gz"))?),
         Compression::fast(),
     );
-    let mut buckets = Buckets::new(dir, false)?;
+    let mut buckets = Buckets::new(dir, false, content_defined)?;
     let mut current = String::new();
     let mut rows = vec![];
     let (mut terms, mut postings) = (0usize, 0usize);
@@ -234,7 +285,15 @@ pub fn terms(
         serde_json::to_writer(&mut vocab, &term)?;
         vocab.write_all(b"\n")?;
         let idf = scoring.idf(&term, rows.len())?;
-        let entry = Record::term(term, rows, idf, &mut blocks, filters)?;
+        let entry = Record::term(
+            term,
+            rows,
+            idf,
+            &mut blocks,
+            filters,
+            manifest["features"]["adaptivePostings"] == true,
+            &mut layout,
+        )?;
         buckets.add(entry)?;
         terms += 1;
         postings += rows.len();
@@ -260,8 +319,14 @@ pub fn terms(
     Ok(())
 }
 
-pub fn authority(dir: &Path, runs: Runs, manifest: &mut Value, compact: bool) -> Result<()> {
-    let mut buckets = Buckets::new(dir, true)?;
+pub fn authority(
+    dir: &Path,
+    runs: Runs,
+    manifest: &mut Value,
+    compact: bool,
+    content_defined: bool,
+) -> Result<()> {
+    let mut buckets = Buckets::new(dir, true, content_defined)?;
     let mut sidecar = crate::sidecar::Writer::create(&dir.join("_build"), compact)?;
     let mut current = String::new();
     let mut best = vec![];
@@ -323,4 +388,54 @@ pub fn authority(dir: &Path, runs: Runs, manifest: &mut Value, compact: bool) ->
         "directory":{"file":file,"bytes":bytes,"logical_bytes":lexicon.len(),"immutable":true}
     }});
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Even a single additional prefix split can change which typo
+    // completions fit the reader's lookup budget. Exercise both inline
+    // and external entries and multi-byte stream offsets.
+    #[test]
+    fn codec_changes_do_not_repartition_the_dictionary() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut fixed = Packs::new(root.path().join("old"))?;
+        let mut cdc = Packs::new(root.path().join("new"))?.content_defined(true);
+        let mut plain = Partition::default();
+        let mut adaptive = Partition::default();
+        let mut filters = Filters::new();
+        let rows: Vec<_> = (0..131072u32)
+            .map(|i| {
+                filters.add([None, None]);
+                (i, 20 + (i / 23) % 5)
+            })
+            .collect();
+        let mut reduced = false;
+        for size in [1, 9, 256, 257, 1450, 2048, 2049, 131072, 4200] {
+            let docs = &rows[..size];
+            let old = Record::term(
+                "star".into(),
+                docs,
+                4.2,
+                &mut fixed,
+                &filters,
+                false,
+                &mut plain,
+            )?;
+            let new = Record::term(
+                "star".into(),
+                docs,
+                4.2,
+                &mut cdc,
+                &filters,
+                true,
+                &mut adaptive,
+            )?;
+            assert_eq!(old.partition_bytes, old.header.len() + old.data.len());
+            assert_eq!(new.partition_bytes, old.partition_bytes);
+            reduced |= new.data.len() < old.data.len();
+        }
+        assert!(reduced);
+        Ok(())
+    }
 }

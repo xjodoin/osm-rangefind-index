@@ -196,3 +196,31 @@ hash. Each profile keeps the existing bounded range and checksum contract.
 
 This layout requires upgraded readers and a separate publication plan for
 joint ownership, cleanup and resume. It is intentionally opt-in.
+
+### Experimental update packing and compression
+
+Two independent booleans are available in the road build options. Both are
+off by default. Existing compact readers can read either layout.
+
+- `contentDefinedPacks` chooses boundaries from the compressed member's
+  checksum, weighted by member size. It limits packs to 1 MiB or the
+  configured `packBytes`, whichever is smaller. Individual members are
+  indivisible. Leaf and overlay packs are separated. Graphs with 32 leaves
+  or fewer keep the usual boundaries to limit extra requests.
+- `adaptiveRoadGzip` compares level 9 and level 10 for cells of at least
+  4096 bytes, keeping the smaller member. The private cache key separates
+  the two compression policies. This trades build CPU for size.
+
+Measure the bytes affected by three independent changes to one edge's
+weight in a single profile. From the native workspace, set `RF_EDIT_PBF`
+to a local extract and run the following command.
+
+```sh
+cargo test --release --locked -p rf-roads road_edit_bytes -- --ignored --nocapture
+```
+
+The test uses the same car graph and profile for both layouts. A new key
+counts as changed even if its contents exist at another path. The root
+manifest counts on every run. This estimates potential upload traffic
+within one publication prefix. Check the actual route workload too.
+Additional requests can outweigh the benefit of smaller updates.

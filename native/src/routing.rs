@@ -142,7 +142,9 @@ fn prefix(key: &str, depth: usize) -> &str {
     }
     key
 }
+mod prefix;
 struct Suggest {
+    fst: Option<prefix::PrefixIndex>,
     packs: Packs,
     segments: Directory,
     shard: String,
@@ -159,9 +161,16 @@ impl Suggest {
         }
         let count = self.entries.count;
         let ptr = self.packs.append(&self.entries.finish(b"RFAU", 5))?;
-        self.index.add(&self.shard);
-        self.index.bytes.seq(&[self.max_rank, count]);
-        ptr.encode(&mut self.index.bytes, false);
+        if let Some(fst) = &mut self.fst {
+            fst.page(ptr, self.max_rank, count);
+            if fst.full() {
+                fst.finish(&mut self.segments)?;
+            }
+        } else {
+            self.index.add(&self.shard);
+            self.index.bytes.seq(&[self.max_rank, count]);
+            ptr.encode(&mut self.index.bytes, false);
+        }
         self.shards += 1;
         self.max_rank = 0;
         if self.index.count >= 512 {
@@ -172,7 +181,17 @@ impl Suggest {
     fn add(&mut self, key: &str, rows: &[(usize, Value)]) -> Result<()> {
         let shard = prefix(key, 10);
         if self.shard != shard {
-            self.flush()?;
+            // Never split an existing ten-unit prefix across two pages.
+            // Join only adjacent small buckets to cap sparse-query overfetch.
+            if self.fst.as_ref().is_none_or(|fst| fst.full())
+                || self.entries.count >= 32
+                || self.entries.bytes.len() >= 2048
+            {
+                self.flush()?;
+            }
+            if let Some(fst) = &mut self.fst {
+                fst.add(shard, self.entries.count == 0);
+            }
             self.shard = shard.to_string();
         }
         self.entries.add(key);
@@ -204,9 +223,15 @@ impl Suggest {
         Ok(())
     }
 }
-pub fn suggest(base: &Path, paths: &[PathBuf], ids: &[String]) -> Result<Option<Value>> {
+pub fn suggest(
+    base: &Path,
+    paths: &[PathBuf],
+    ids: &[String],
+    compact: bool,
+) -> Result<Option<Value>> {
     let auth = base.join("authority");
     let mut writer = Suggest {
+        fst: compact.then(prefix::PrefixIndex::default),
         packs: Packs::new(auth.join("packs"))?,
         segments: Directory::new(auth.join("lexicon-directory"))?,
         shard: String::new(),
@@ -221,6 +246,9 @@ pub fn suggest(base: &Path, paths: &[PathBuf], ids: &[String]) -> Result<Option<
         return Ok(None);
     }
     writer.flush()?;
+    if let Some(fst) = &mut writer.fst {
+        fst.finish(&mut writer.segments)?;
+    }
     writer.index.segment(&mut writer.segments, b"RFLP")?;
     let mut dir = writer.segments.finish()?;
     for field in ["root", "pages"] {
@@ -235,10 +263,13 @@ pub fn suggest(base: &Path, paths: &[PathBuf], ids: &[String]) -> Result<Option<
         .iter()
         .map(|s| auth.join("packs").join(s).metadata().map(|m| m.len()))
         .sum::<std::io::Result<u64>>()?;
-    let auto = json!({"format":"rflexicon-v2","weighted":true,"keys":keys,"rows":rows,"shards":shards,
+    let mut auto = json!({"format":"rflexicon-v2","weighted":true,"keys":keys,"rows":rows,"shards":shards,
   "root":{"file":format!("authority/{file}"),"bytes":bytes,"logical_bytes":raw.len(),"immutable":true},
   "segments":{"entries":shards,"count":dir["entries"],"segment_shards":512,"directory":dir,"pack_dir":"authority/lexicon-directory/packs/","packs":dir["pack_table"]},
   "authority_packs":packs.len(),"hot_prefixes":0,"hot_list_size":0,"hot_bytes":0});
+    if compact {
+        auto["segments"]["encoding"] = json!("rf-prefix-fst-v2");
+    }
     Ok(Some(
         json!({"format":"rfsuggestroute-v2","version":2,"weighted":true,"shard_ids":ids,"keys":keys,"rows":rows,
  "authority":{"storage":"range-pack-v1","compression":"gzip-member","format":"rfauth-v2","fields":[],"max_rows_per_key":16,"base_shard_depth":10,"max_shard_depth":10,"target_shard_rows":4096,"keys":keys,"rows":rows,"shards":shards,"autocomplete":auto,"packs":packs,"pack_bytes":pack_bytes}}),

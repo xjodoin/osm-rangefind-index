@@ -122,7 +122,7 @@ impl Filters {
     pub fn summaries(&self) -> bool {
         self.words != [0, 0]
     }
-    pub fn publish(&mut self, dir: &Path, manifest: &mut Value) -> Result<()> {
+    pub fn publish(&mut self, dir: &Path, manifest: &mut Value, adaptive: bool) -> Result<()> {
         let mut packs = Packs::new(dir.join("filter-bitmaps/packs"))?;
         let mut fields = json!({});
         let mut filters = vec![];
@@ -164,7 +164,7 @@ impl Filters {
                 }
                 for (j, &code) in batch.iter().enumerate() {
                     indices[code] = None;
-                    let p = packs.append(&maps[j])?;
+                    let p = write_bitmap(&mut packs, &maps[j], adaptive)?;
                     values[code.to_string()] = json!({"count":counts[code],"packIndex":p.pack,"offset":p.start,"length":p.len,"physicalLength":p.len,"logicalLength":p.raw,"checksum":{"algorithm":"sha256","value":hex::encode(p.hash)}});
                 }
             }
@@ -186,7 +186,7 @@ impl Filters {
                 for &doc in docs {
                     map[12 + (doc as usize >> 3)] |= 1 << (doc & 7);
                 }
-                let p = packs.append(&map)?;
+                let p = write_bitmap(&mut packs, &map, adaptive)?;
                 values[code.to_string()] = json!({"count":docs.len(),"packIndex":p.pack,"offset":p.start,"length":p.len,"physicalLength":p.len,"logicalLength":p.raw,"checksum":{"algorithm":"sha256","value":hex::encode(p.hash)}});
             }
             fields[name] = json!({"name":name,"kind":"facet","values":values});
@@ -205,6 +205,9 @@ impl Filters {
         let meta = json!({"format":"rffilterbitmap-v1","storage":"range-pack-v1","compression":"gzip-member","fields":fields,"packs":table});
         let (file, _, _) = object(dir, "filter-bitmaps/manifest", &serde_json::to_vec(&meta)?)?;
         manifest["lazy_manifests"]["filter_bitmaps"] = json!(file);
+        if adaptive {
+            manifest["features"]["adaptiveBitmapsV2"] = json!(true);
+        }
         manifest["features"]["filterBitmaps"] = json!(true);
         manifest["block_filters"] = json!(filters);
         Ok(())
@@ -244,4 +247,32 @@ fn access_masks_are_complete_or_omitted() {
     f.add([Some(1), None]);
     f.detail("wheelchair", &[1], 0);
     assert!(f.detail_masks(crate::access::GROUPS[0]).is_none());
+}
+
+/// Independent decisions keep dense bitsets as-is. For sparse sets store
+/// gap-coded nonzero bytes. The reader expands once into the same hot cache.
+fn write_bitmap(packs: &mut Packs, raw: &[u8], adaptive: bool) -> Result<crate::binary::Ptr> {
+    if !adaptive || raw.len() < 76 || raw.len() - 12 > 32 * 1024 * 1024 {
+        return packs.append(raw);
+    }
+    let mut sparse = raw[..12].to_vec();
+    sparse[4] = 2;
+    let mut next = 0;
+    for (index, &v) in raw[12..].iter().enumerate() {
+        if v != 0 {
+            sparse.var(index - next);
+            sparse.push(v);
+            next = index + 1;
+            if sparse.len() >= raw.len() {
+                return packs.append(raw);
+            }
+        }
+    }
+    let dense = crate::binary::compressed(raw);
+    let candidate = crate::binary::compressed(&sparse);
+    if candidate.len() < dense.len() {
+        packs.append_compressed(&candidate, sparse.len())
+    } else {
+        packs.append_compressed(&dense, raw.len())
+    }
 }

@@ -915,6 +915,13 @@ impl Workers<'_, '_> {
             config["adaptiveDocPages"] = json!(true);
             config["mixedDocPages"] = json!(true);
             config["numericDocDeltas"] = json!(true);
+            // Apply format preferences only after validating the checkpoint.
+            // The 1.3 reader can combine legacy bases and compact deltas.
+            // Do not change the corpus fingerprint or force completed shards
+            // through another build just to migrate their storage.
+            if self.lock().config["compactSearchV3"] == true {
+                rf_search::enable_compact_search(&mut config);
+            }
             config["privateIdMap"] = json!(self.store.is_some());
             config["docs"] = entry["docs"].clone();
             config["osmDocs"] = entry["enrichment"]["osmDocs"].clone();
@@ -1218,6 +1225,12 @@ impl Job<'_> {
             self.args.no_suggest_routing,
             self.args.no_category_lexicon
         ]));
+        let compact_prefixes = self.config["autocompleteFstV2"] == true;
+        let key = if compact_prefixes && !self.args.no_suggest_routing {
+            digest(&json!([key, "rf-prefix-fst-v2"]))
+        } else {
+            key
+        };
         // An optional late rebase keeps the same corpus identity but
         // changes the ordinal hints in its routing sidecars.
         let key = shared_key.map_or_else(|| key.clone(), |d| digest(&json!([key, d])));
@@ -1241,7 +1254,7 @@ impl Job<'_> {
                 blocks["text_routing"] = routing::text(tmp.path(), paths, ids, &first["analysis"])?;
             }
             if !self.args.no_suggest_routing {
-                if let Some(s) = routing::suggest(tmp.path(), paths, ids)? {
+                if let Some(s) = routing::suggest(tmp.path(), paths, ids, compact_prefixes)? {
                     blocks["suggest_routing"] = s;
                 }
             }

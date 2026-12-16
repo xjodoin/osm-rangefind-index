@@ -194,3 +194,60 @@ fn numeric_marker_only_on_opted_in_mixed_primary_pages() -> Result<()> {
     assert!(rollback["docs"]["pages"]["pointers"].is_object());
     Ok(())
 }
+
+#[test]
+fn address_encoding_is_primary_only_and_rollback_rebuilds() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let input = tmp.path().join("input");
+    let mut rows = File::create(&input)?;
+    for i in 0..157 {
+        let number = format!("0{i}B");
+        let title = format!("{number} Rue Noël, Québec, CA");
+        let row = json!({"id":format!("node/{i}"),"name":title,"address":title,
+            "street":"Rue Noël","house_number":number,"city":"Québec","country":"CA",
+            "lat":45.0,"lon":-71.0,"details":{"access":"yes"}});
+        writeln!(rows, "{row}")?;
+    }
+    drop(rows);
+    let mut config = json!({"docPageSize":8,"adaptiveDocPages":true,
+        "mixedDocPages":true,"numericDocDeltas":true,"addressPagesV2":true,"osmDocs":19});
+    let v2 = tmp.path().join("v2");
+    let m = rf_search::build(&input, &v2, &config)?;
+    assert_eq!(m["docs"]["pages"]["encoding"], "rfdocpagecols-v2");
+    assert_eq!(m["docs"]["extras"]["encoding"], "rfdocpagecols-v1");
+    config["addressPagesV2"] = json!(false);
+    let old = rf_search::update(&v2, &input, &input, &tmp.path().join("rollback"), &config)?;
+    assert_eq!(old["docs"]["pages"]["encoding"], "rfdocpagecols-v1");
+    assert!(old["generations"].is_null());
+    Ok(())
+}
+
+#[test]
+fn dictionary_and_sparse_facets_are_opt_in_and_rollback_rebuilds() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let input = tmp.path().join("input");
+    let mut rows = File::create(&input)?;
+    for i in 0..2000 {
+        let row = json!({"id":format!("node/{i}"),"name":"Cafe","category":"amenity",
+            "type":if i%991==0 {"cafe"} else {"shop"}, "lat":45.0,"lon":-71.0});
+        writeln!(rows, "{row}")?;
+    }
+    drop(rows);
+    let config = json!({"docPageSize":8,"adaptiveDocPages":true,"mixedDocPages":true,"numericDocDeltas":true,"osmDocs":2000});
+    let mut new = config.clone();
+    new["zstdPagesV2"] = json!(true);
+    new["adaptiveBitmapsV2"] = json!(true);
+    let v2 = tmp.path().join("v2");
+    let m = rf_search::build(&input, &v2, &new)?;
+    assert_eq!(m["docs"]["pages"]["compression"], "gzip-or-zstd-v2");
+    let expected = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(include_bytes!(
+        "../src/rfpc-v2.dict"
+    )));
+    assert_eq!(m["docs"]["pages"]["dictionary"], &expected[..24]);
+    assert_eq!(m["features"]["adaptiveBitmapsV2"], true);
+    let old = rf_search::update(&v2, &input, &input, &tmp.path().join("rollback"), &config)?;
+    assert_eq!(old["docs"]["pages"]["compression"], "gzip-member");
+    assert!(old["features"]["adaptiveBitmapsV2"].is_null());
+    assert!(old["generations"].is_null());
+    Ok(())
+}

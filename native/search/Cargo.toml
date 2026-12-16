@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+zstd = { version = "0.13", default-features = false, features = ["zdict_builder"] }
 anyhow = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde = { version = "1", features = ["derive"] }
@@ -14,5 +15,8 @@ sha2 = "0.10"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 lz4_flex = "0.12"
-rangefind = {git = "https://github.com/xjodoin/rangefind", rev="455b5b1893ae2dbb0396af7f157d817c1557585b",default-features = false, features=["analysis", "authority"]}
+rangefind = {git = "https://github.com/xjodoin/rangefind", rev="1f6b495c4ed5cbadd6b731bec19e03685f9a227e",default-features = false, features=["analysis", "authority"]}
 tempfile = "3"
+
+[dev-dependencies]
+rangefind = {git = "https://github.com/xjodoin/rangefind", rev="1f6b495c4ed5cbadd6b731bec19e03685f9a227e",default-features = false, features=["codec"]}

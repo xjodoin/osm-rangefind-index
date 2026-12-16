@@ -12,6 +12,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod spatial;
+mod street;
+
 const CHUNK: usize = 2048;
 const FACETS: [&str; 17] = [
     "category",
@@ -107,6 +110,18 @@ pub(crate) fn reusable(dir: &Path, docs: &Value, config: &Value, remote: bool) -
     let grouped = grouped(config);
     let (folder, pointers) = if grouped {
         let pages = &docs["pages"];
+        if pages["compression"] == "gzip-or-zstd-v2" && config["zstdPagesV2"] != true {
+            return false;
+        }
+        let encoding = pages["encoding"].as_str().unwrap_or_default();
+        let encoding = if let Some(inner) = encoding.strip_prefix("spatial-v2+") {
+            if config["spatialPagesV2"] != true || pages["pointers"]["order"] != "hilbert-96-v2" {
+                return false;
+            }
+            inner
+        } else {
+            encoding
+        };
         // Upgrades can still read old generations. On rollback every
         // generation must be readable without the numeric extension.
         if let Some(marker) = pages.get("numeric_deltas") {
@@ -116,7 +131,10 @@ pub(crate) fn reusable(dir: &Path, docs: &Value, config: &Value, remote: bool) -
         }
         if !docs["pointers"].is_null()
             || !(supported(&pages["page_size"]) || pages["page_size"] == 24)
-            || pages["encoding"] != "rfdocpagecols-v1"
+            || !(encoding == "rfdocpagecols-v1"
+                || (encoding == ADDRESS_ENCODING
+                    && (config["addressPagesV2"] == true || config["streetPagesV3"] == true))
+                || (encoding == STREET_ENCODING && config["streetPagesV3"] == true))
         {
             return false;
         }
@@ -159,6 +177,8 @@ fn pointers_available(dir: &Path, folder: &str, pointers: &Value, remote: bool) 
 // the first sixteen groups of eight encoded rows and probe their compressed
 // lengths, preserving column boundaries. This needs no second corpus scan.
 type Columns8 = Vec<Column>;
+const STREET_ENCODING: &str = "rfdocpagecols-v3";
+const ADDRESS_ENCODING: &str = "rfdocpagecols-v2";
 const NUMERIC_DELTAS: &str = "zigzag-i32-e7-v1";
 
 // Keep numeric offsets until the page size is known. Predictors always
@@ -169,8 +189,98 @@ struct Column {
     bytes: Vec<u8>,
     numbers: Vec<usize>,
     coordinate: bool,
+    previous_string: Option<(usize, usize)>,
+}
+// Match the exact UTF-8 output of civic enrichment. Unit spelling, leading
+// zeroes and punctuation are significant. Use a literal on any deviation.
+fn civic_matches(row: &Value, mut text: &str) -> bool {
+    for (field, separator) in [
+        ("unit", "-"),
+        ("house_number", " "),
+        ("street", ""),
+        ("city", ", "),
+        ("state", ", "),
+        ("postcode", ", "),
+        ("country", ", "),
+    ] {
+        let Some(value) = row[field].as_str().filter(|s| !s.is_empty()) else {
+            if matches!(field, "street" | "house_number") {
+                return false;
+            }
+            continue;
+        };
+        let tail = if matches!(field, "unit" | "house_number") {
+            text.strip_prefix(value)
+                .and_then(|s| s.strip_prefix(separator))
+        } else {
+            text.strip_prefix(separator)
+                .and_then(|s| s.strip_prefix(value))
+        };
+        let Some(tail) = tail else {
+            return false;
+        };
+        text = tail;
+    }
+    text.is_empty()
 }
 impl Column {
+    // The first value after each sample boundary is literal. No reference
+    // can escape a physical page, even when sample groups are merged.
+    fn template(&mut self, row: &Value, field: &str, first: bool) -> bool {
+        let Some(text) = row[field].as_str() else {
+            self.previous_string = None;
+            return false;
+        };
+        if matches!(field, "name" | "address")
+            && !text.is_empty()
+            && Some(text) == row["title"].as_str()
+        {
+            self.bytes.push(8);
+            return true;
+        }
+        if field == "url"
+            && text
+                .strip_prefix("https://www.openstreetmap.org/")
+                .is_some_and(|id| !id.is_empty() && Some(id) == row["id"].as_str())
+        {
+            self.bytes.push(9);
+            return true;
+        }
+        if matches!(field, "title" | "address") && civic_matches(row, text) {
+            self.bytes.push(10);
+            return true;
+        }
+        if matches!(
+            field,
+            "street"
+                | "suburb"
+                | "city"
+                | "district"
+                | "state"
+                | "postcode"
+                | "country"
+                | "source"
+                | "category"
+                | "type"
+        ) && text.len() <= 4096
+        {
+            if !first
+                && self.previous_string.is_some_and(|(offset, len)| {
+                    len == text.len() && &self.bytes[offset..offset + len] == text.as_bytes()
+                })
+            {
+                self.bytes.push(11);
+            } else {
+                self.bytes.push(4);
+                self.bytes.text(text);
+                self.previous_string = Some((self.bytes.len() - text.len(), text.len()));
+            }
+            return true;
+        }
+        self.previous_string = None;
+        false
+    }
+
     fn add(&mut self, value: &Value, field: &str, deltas: bool) -> Result<()> {
         if deltas && value.is_number() {
             self.numbers.push(self.bytes.len());
@@ -203,6 +313,7 @@ impl Column {
         out.extend_from_slice(&self.bytes[pos..]);
     }
     fn prepend(&mut self, prefix: &Self) {
+        self.previous_string = None;
         self.bytes.splice(..0, prefix.bytes.iter().copied());
         for pos in &mut self.numbers {
             *pos += prefix.bytes.len();
@@ -254,7 +365,7 @@ impl Sample {
         }
     }
 
-    fn page(groups: &[Columns8]) -> Vec<u8> {
+    fn page(groups: &[Columns8], address_v2: bool) -> Vec<u8> {
         let fields = groups[0].len();
         let mut raw = Vec::with_capacity(
             16 + groups
@@ -264,7 +375,11 @@ impl Sample {
                 .sum::<usize>(),
         );
         raw.extend_from_slice(b"RFPC");
-        raw.seq(&[1, groups.len() * MIN_PAGE, fields]);
+        raw.seq(&[
+            if address_v2 { 2 } else { 1 },
+            groups.len() * MIN_PAGE,
+            fields,
+        ]);
         for field in 0..fields {
             let mut previous = 0;
             for group in groups {
@@ -278,7 +393,7 @@ impl Sample {
         let mut total = 0;
         let mut peak = 0;
         for group in self.groups.chunks_exact(size / MIN_PAGE) {
-            let len = crate::binary::compressed(&Self::page(group)).len();
+            let len = crate::binary::compressed(&Self::page(group, false)).len();
             total += len;
             peak = peak.max(len);
         }
@@ -343,6 +458,8 @@ struct Pages {
     fields: Vec<&'static str>,
     columns: Vec<Column>,
     deltas: bool,
+    address_v2: bool,
+    street_v3: bool,
     count: usize,
     pool: Pool,
 }
@@ -388,9 +505,15 @@ impl Pages {
             },
             columns: vec![Column::default(); fields.len()],
             deltas: split && !extras && config["numericDocDeltas"] == true,
+            address_v2: !extras
+                && (config["addressPagesV2"] == true || config["streetPagesV3"] == true),
+            street_v3: !extras && config["streetPagesV3"] == true,
             fields,
             count: 0,
-            pool: Pool::new(if extras { 1 } else { workers })?,
+            pool: Pool::new(
+                if extras { 1 } else { workers },
+                !extras && config["zstdPagesV2"] == true,
+            )?,
         })
     }
     fn add(&mut self, row: &Value, extra: Option<u32>) -> Result<Option<Batch>> {
@@ -398,6 +521,9 @@ impl Pages {
             if field == EXTRA_ORDINAL {
                 column.add(&Value::from(extra), field, self.deltas)?;
             } else {
+                if self.address_v2 && column.template(row, field, self.count == 0) {
+                    continue;
+                }
                 column.add(&row[field], field, self.deltas)?;
             }
         }
@@ -442,7 +568,13 @@ impl Pages {
             self.count += MIN_PAGE;
         }
         for group in groups {
-            if let Some(batch) = self.pool.push(Sample::page(group))? {
+            let bytes = if self.street_v3 {
+                street::encode(group, &self.fields, self.size)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| Sample::page(group, self.address_v2));
+            if let Some(batch) = self.pool.push(bytes)? {
                 ready.extend(batch);
             }
         }
@@ -452,6 +584,20 @@ impl Pages {
         if self.count == 0 {
             return Ok(None);
         }
+        if self.street_v3 {
+            if let Some(bytes) = street::encode(
+                std::slice::from_ref(&self.columns),
+                &self.fields,
+                self.count,
+            ) {
+                for col in &mut self.columns {
+                    col.numbers.clear();
+                    col.bytes.clear();
+                }
+                self.count = 0;
+                return self.pool.push(bytes);
+            }
+        }
         let mut bytes = Vec::with_capacity(
             16 + self
                 .columns
@@ -460,7 +606,11 @@ impl Pages {
                 .sum::<usize>(),
         );
         bytes.extend_from_slice(b"RFPC");
-        bytes.seq(&[1, self.count, self.fields.len()]);
+        bytes.seq(&[
+            if self.address_v2 { 2 } else { 1 },
+            self.count,
+            self.fields.len(),
+        ]);
         for col in &mut self.columns {
             col.write(&mut bytes, &mut 0);
             col.numbers.clear();
@@ -478,6 +628,7 @@ pub struct Docs {
     extra_count: u32,
     extra_dir: Option<PathBuf>,
     boundary: Option<u32>,
+    spatial: Option<spatial::Order>,
 }
 impl Docs {
     pub fn new(dir: &Path, config: &Value) -> Result<Self> {
@@ -500,6 +651,9 @@ impl Docs {
             compact_ids,
             main,
             boundary,
+            spatial: (config["spatialPagesV2"] == true && grouped(config))
+                .then(|| spatial::Order::new(dir))
+                .transpose()?,
             sidecar: None,
             extra_count: 0,
             extra_dir: mixed(config).then(|| dir.to_owned()),
@@ -513,6 +667,9 @@ impl Docs {
         }
         self.ids.write_all(b"\n")?;
         if self.boundary == Some(index) {
+            if let Some(order) = &mut self.spatial {
+                order.flush(&mut self.main)?;
+            }
             self.main.start_civic(index)?;
         }
         let mut ordinal = None;
@@ -527,11 +684,20 @@ impl Docs {
                 self.extra_count += 1;
             }
         }
+        if let Some(order) = &mut self.spatial {
+            return order.push(doc, ordinal, &mut self.main);
+        }
         self.main.add(doc, ordinal)
     }
-    pub fn finish(self, dir: &Path, total: u32) -> Result<Value> {
+    pub fn finish(mut self, dir: &Path, total: u32) -> Result<Value> {
+        if let Some(order) = &mut self.spatial {
+            order.flush(&mut self.main)?;
+        }
         self.ids.finish()?.flush()?;
         let mut docs = self.main.finish(dir, total)?;
+        if let Some(order) = self.spatial {
+            order.finish(dir, &mut docs["pages"], total as usize)?;
+        }
         if let Some(extras) = self.sidecar {
             let mut pages = extras.finish(dir, self.extra_count)?["pages"].take();
             pages["packs_path"] = json!("docs/extra-packs/");
@@ -568,7 +734,8 @@ impl Store {
             "docs/page-packs"
         } else {
             "docs/packs"
-        }))?;
+        }))?
+        .content_defined(config["contentDefinedPacks"] == true);
         let pointers = BufWriter::new(File::create(Self::scratch(dir, extras))?);
         Ok(Self {
             pages,
@@ -632,10 +799,13 @@ impl Store {
                 self.store_pages(batch)?;
             }
         }
+        let street_v3 = pages.as_ref().is_some_and(|p| p.street_v3);
+        let address_v2 = pages.as_ref().is_some_and(|p| p.address_v2);
         let deltas = pages.as_ref().is_some_and(|p| p.deltas);
         let prefix = pages.as_ref().and_then(|p| p.prefix);
         let tail_size = pages.as_ref().map_or(1, |p| p.size);
         let page_size = prefix.map_or(tail_size, |(_, size)| size);
+        let mut dictionary = None;
         let (fields, total, magic, folder, format, order) = if let Some(mut pages) = pages {
             if let Some(batch) = pages.flush()? {
                 self.store_pages(batch)?;
@@ -643,6 +813,7 @@ impl Store {
             while let Some(batch) = pages.pool.drain()? {
                 self.store_pages(batch)?;
             }
+            dictionary = pages.pool.dictionary();
             (
                 Some(pages.fields),
                 if let Some((boundary, size)) = prefix {
@@ -727,6 +898,15 @@ impl Store {
                 "storage":"range-pack-v1","format":"rfdocpage-v1","encoding":"rfdocpagecols-v1","compression":"gzip-member",
                 "fields":fields,"page_size":page_size,"max_overfetch_docs":16,"pointers":pointers,"packs":table.len()
             });
+            if street_v3 {
+                docs["pages"]["encoding"] = json!(STREET_ENCODING);
+            } else if address_v2 {
+                docs["pages"]["encoding"] = json!(ADDRESS_ENCODING);
+            }
+            if let Some(dict) = dictionary {
+                docs["pages"]["compression"] = json!("gzip-or-zstd-v2");
+                docs["pages"]["dictionary"] = json!(dict);
+            }
             if deltas {
                 docs["pages"]["numeric_deltas"] = json!(NUMERIC_DELTAS);
             }
@@ -823,12 +1003,12 @@ pub struct Columns {
     sorted: crate::sorted::NumericSort,
 }
 impl Columns {
-    pub fn new(dir: &Path, scratch: &Path) -> Result<Self> {
+    pub fn new(dir: &Path, scratch: &Path, content_defined: bool) -> Result<Self> {
         Ok(Self {
             sorted: crate::sorted::NumericSort::new(scratch)?,
             facets: Default::default(),
             numbers: Default::default(),
-            packs: Packs::new(dir.join("doc-values/packs"))?,
+            packs: Packs::new(dir.join("doc-values/packs"))?.content_defined(content_defined),
             chunks: Default::default(),
             start: 0,
         })
@@ -1054,6 +1234,37 @@ impl Columns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_templates_preserve_exceptions_and_page_boundaries() -> Result<()> {
+        let row = json!({"id":"way/42","title":"02-001B Rue Noël, Québec, QC, G1X, CA",
+            "name":"02-001B Rue Noël, Québec, QC, G1X, CA","address":"02-001B Rue Noël, Québec, QC, G1X, CA",
+            "house_number":"001B","unit":"02","street":"Rue Noël","city":"Québec","state":"QC",
+            "postcode":"G1X","country":"CA","url":"https://www.openstreetmap.org/way/42"});
+        assert!(civic_matches(&row, row["title"].as_str().unwrap()));
+        assert!(!civic_matches(&row, "02-1B Rue Noël, Québec, QC, G1X, CA"));
+        let mut col = Column::default();
+        for (field, tag) in [("title", 10), ("name", 8), ("address", 8), ("url", 9)] {
+            assert!(col.template(&row, field, true));
+            assert_eq!(col.bytes.last(), Some(&tag));
+        }
+        let mut city = Column::default();
+        for first in [true, false, true] {
+            assert!(city.template(&row, "city", first));
+        }
+        let mut expected = vec![4];
+        expected.text("Québec");
+        let literal = expected.clone();
+        expected.push(11);
+        expected.extend(literal);
+        assert_eq!(city.bytes, expected);
+        let mut special = row;
+        special["address"] = json!("Rue Noël 001B, unité 02");
+        special["url"] = json!("https://example.com/way/42");
+        assert!(!col.template(&special, "address", true));
+        assert!(!col.template(&special, "url", true));
+        Ok(())
+    }
 
     #[test]
     fn numeric_wire_preserves_escapes_and_prediction() -> Result<()> {

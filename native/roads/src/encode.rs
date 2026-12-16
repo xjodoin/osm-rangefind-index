@@ -1,5 +1,7 @@
 //! rfroutegraph-v1 codecs. Every object is an independently checksummed
 //! gzip member. The manifest is the final write, after all pack names exist.
+#[path = "../../pack_boundary.rs"]
+mod pack_boundary;
 use crate::{
     extract::{Graph, Point},
     overlay::{bounds, Hierarchy, Layout, PartitionCache},
@@ -49,6 +51,24 @@ pub(crate) fn gzip(compressor: &mut Compressor, data: &[u8]) -> Result<Vec<u8>> 
     out.truncate(bytes);
     Ok(out)
 }
+/// Retain the original member unless a denser parse improves on level nine.
+/// Small routing cells rarely amortize a second pass.
+pub(crate) fn compress_cell(
+    standard: &mut Compressor,
+    dense: &mut Option<Compressor>,
+    raw: &[u8],
+) -> Result<Vec<u8>> {
+    let base = gzip(standard, raw)?;
+    if raw.len() >= 4096 {
+        if let Some(dense) = dense {
+            let other = gzip(dense, raw)?;
+            if other.len() < base.len() {
+                return Ok(other);
+            }
+        }
+    }
+    Ok(base)
+}
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -84,18 +104,30 @@ struct Writer {
     dir: String,
     path: PathBuf,
     capacity: usize,
+    content_defined: bool,
     names: Vec<String>,
     packs: [Pack; 2],
 }
 impl Writer {
-    fn new(out: &Path, id: String, dir: String, capacity: usize) -> Result<Self> {
+    fn new(
+        out: &Path,
+        id: String,
+        dir: String,
+        capacity: usize,
+        content_defined: bool,
+    ) -> Result<Self> {
         let path = out.join(&dir);
         fs::create_dir_all(&path)?;
         Ok(Self {
             id,
             dir,
             path,
-            capacity,
+            capacity: if content_defined {
+                capacity.min(1024 * 1024)
+            } else {
+                capacity
+            },
+            content_defined,
             names: vec![],
             packs: Default::default(),
         })
@@ -113,8 +145,14 @@ impl Writer {
         }
         Ok(())
     }
-    fn add(&mut self, c: &mut Compressor, stream: usize, raw: &[u8]) -> Result<Pointer> {
-        self.add_compressed(stream, raw.len(), gzip(c, raw)?, None)
+    fn add(
+        &mut self,
+        c: &mut Compressor,
+        dense: &mut Option<Compressor>,
+        stream: usize,
+        raw: &[u8],
+    ) -> Result<Pointer> {
+        self.add_compressed(stream, raw.len(), compress_cell(c, dense, raw)?, None)
     }
     fn add_compressed(
         &mut self,
@@ -132,7 +170,12 @@ impl Writer {
             // The directory still addresses packs by ordinal. Name leaf
             // packs by their first leaf so an earlier spill cannot rename
             // every later object. Numeric prefixes are reader/GC compatible.
-            pack.prefix = leaf_id.map_or(pack.index, |id| id * 2 + stream);
+            pack.prefix = if self.content_defined {
+                // Keep the key stable when the same content changes ordinal.
+                stream
+            } else {
+                leaf_id.map_or(pack.index, |id| id * 2 + stream)
+            };
             self.names.push(String::new())
         }
         let result = Pointer {
@@ -143,6 +186,16 @@ impl Writer {
             digest: Sha256::digest(&compressed).into(),
         };
         pack.buffer.extend(compressed);
+        if self.content_defined
+            && pack_boundary::cut(
+                pack.buffer.len(),
+                result.length,
+                &result.digest,
+                self.capacity,
+            )
+        {
+            self.flush(stream)?;
+        }
         Ok(result)
     }
     fn close(&mut self) -> Result<()> {
@@ -656,6 +709,11 @@ fn write_graph(
     } else {
         option("shards", estimated).clamp(1, layout.top_cells())
     };
+    // Small graphs fit in one conventional group. Splitting those forces
+    // extra round trips without protecting much unchanged data.
+    let content_defined = config["contentDefinedPacks"] == true && layout.leaves.len() > 32;
+    let mut dense = (config["adaptiveRoadGzip"] == true)
+        .then(|| Compressor::new(CompressionLvl::new(10).unwrap()));
     let mut writers = Vec::new();
     for i in 0..shard_count {
         let (id, dir) = if shard_count == 1 {
@@ -663,9 +721,15 @@ fn write_graph(
         } else {
             (format!("shard-{i:02}"), format!("shards/{i:02}"))
         };
-        writers.push(Writer::new(out, id, dir, pack_size)?)
+        writers.push(Writer::new(out, id, dir, pack_size, content_defined)?)
     }
-    writers.push(Writer::new(out, "__top".into(), "top".into(), pack_size)?);
+    writers.push(Writer::new(
+        out,
+        "__top".into(),
+        "top".into(),
+        pack_size,
+        content_defined,
+    )?);
     let mut c = Compressor::new(CompressionLvl::new(9).unwrap());
     let top_width = *layout.widths.last().unwrap();
     let shard = |leaf: usize| leaf / top_width * shard_count / layout.top_cells();
@@ -679,7 +743,7 @@ fn write_graph(
         let b = bounds(g.nodes[range.clone()].iter().copied());
         let (data, geometry) = leaf(&g, &layout, id, b, shared.map(|(_, refs)| refs), compact)?;
         let w = &mut writers[shard(id)];
-        if id % group == 0 {
+        if !content_defined && id % group == 0 {
             w.flush(0)?;
             w.flush(1)?;
         }
@@ -693,8 +757,8 @@ fn write_graph(
         if compact {
             source.update(&data);
             let bytes = match reuse.as_deref_mut() {
-                Some(cache) => cache.gzip(&mut c, &data)?,
-                None => gzip(&mut c, &data)?,
+                Some(cache) => cache.gzip(&mut c, &mut dense, &data)?,
+                None => compress_cell(&mut c, &mut dense, &data)?,
             };
             let pointer = w.add_compressed(0, data.len(), bytes, Some(id))?;
             // Both logical columns share a checksummed range. Readers
@@ -715,14 +779,20 @@ fn write_graph(
             source.update((raw.len() as u64).to_le_bytes());
             source.update(raw);
             let bytes = match reuse.as_deref_mut() {
-                Some(cache) => cache.gzip(&mut c, raw)?,
-                None => gzip(&mut c, raw)?,
+                Some(cache) => cache.gzip(&mut c, &mut dense, raw)?,
+                None => compress_cell(&mut c, &mut dense, raw)?,
             };
             let pointer = w.add_compressed(stream, raw.len(), bytes, Some(id))?;
             pointer.encode(&mut directory);
         }
     }
 
+    // Overlay changes should never dirty a pack of unchanged leaf members.
+    if content_defined {
+        for w in &mut writers {
+            w.flush(0)?;
+        }
+    }
     // Overlays need the directed topology and physical limits only. Free
     // shape points and lane dictionaries before allocating shortcut tables.
     drop(std::mem::take(&mut g.geometry));
@@ -754,10 +824,10 @@ fn write_graph(
         for (i, pointers) in top_cells.iter_mut().enumerate() {
             let w = &mut writers[shard(i * top_width)];
             let slice = h.slice(i, |level, id, data| {
-                levels[level - 1][id].push(w.add(&mut c, 0, &data)?);
+                levels[level - 1][id].push(w.add(&mut c, &mut dense, 0, &data)?);
                 Ok(())
             })?;
-            pointers.push(writers[shard_count].add(&mut c, 0, &slice)?);
+            pointers.push(writers[shard_count].add(&mut c, &mut dense, 0, &slice)?);
         }
     }
     g.tables.limits = limits;
@@ -836,4 +906,97 @@ pub(crate) fn publish(out: &Path, manifest: Value) -> Result<Value> {
     )?;
     fs::rename(out.join("manifest.json.partial"), out.join("manifest.json"))?;
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libdeflater::Decompressor;
+
+    #[test]
+    fn adaptive_cell_is_lossless_and_never_larger() -> Result<()> {
+        let mut c = Compressor::new(CompressionLvl::new(9).unwrap());
+        let mut dense = Some(Compressor::new(CompressionLvl::new(10).unwrap()));
+        let mut decoder = Decompressor::new();
+        for size in [5, 4095, 4096, 80000] {
+            let raw: Vec<_> = (0..size).map(|i| (i * 17 % 251) as u8).collect();
+            let baseline = gzip(&mut c, &raw)?;
+            let candidate = compress_cell(&mut c, &mut dense, &raw)?;
+            assert!(candidate.len() <= baseline.len());
+            assert_eq!(compress_cell(&mut c, &mut None, &raw)?, baseline);
+            let mut decoded = vec![0; size];
+            assert_eq!(
+                decoder.gzip_decompress(&candidate, &mut decoded).unwrap(),
+                size
+            );
+            assert_eq!(decoded, raw);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packs_survive_an_earlier_split() -> Result<()> {
+        let stage = tempfile::tempdir()?;
+        let write = |dir: &str, insert: bool| -> Result<Vec<String>> {
+            let mut w = Writer::new(stage.path(), "all".into(), dir.into(), 128, true)?;
+            if insert {
+                w.add_compressed(0, 128, vec![255; 128], Some(0))?;
+            }
+            for i in 0..12 {
+                let bytes = vec![i; 32];
+                let p = w.add_compressed(0, bytes.len(), bytes, Some(i.into()))?;
+                assert!(p.offset + p.length <= w.capacity);
+            }
+            w.close()?;
+            Ok(w.names)
+        };
+        let old = write("old", false)?;
+        let new = write("new", true)?;
+        assert!(old.len() >= 3);
+        assert_eq!(old, &new[1..]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set RF_EDIT_PBF to a real road extract"]
+    fn road_edit_bytes() -> Result<()> {
+        let input = PathBuf::from(std::env::var("RF_EDIT_PBF")?);
+        let stage = tempfile::tempdir()?;
+        let mut source = crate::Source::new(&input, stage.path(), 4)?;
+        for cdc in [false, true] {
+            let config = json!({"compact":true,"contentDefinedPacks":cdc});
+            let mut old = std::collections::HashSet::new();
+            for position in [None, Some(1), Some(2), Some(3)] {
+                let (mut g, bytes) = source.graph("car", &config)?;
+                if let Some(i) = position {
+                    let at = g.edges.len() * i / 4;
+                    g.edges[at].weight += 100;
+                }
+                let output = tempfile::tempdir()?;
+                write(output.path(), g, "car", &config, bytes, None)?;
+                let (mut changed, mut total) = (0, 0);
+                let mut stack = vec![output.path().to_path_buf()];
+                while let Some(dir) = stack.pop() {
+                    for entry in fs::read_dir(dir)? {
+                        let path = entry?.path();
+                        if path.is_dir() {
+                            stack.push(path);
+                            continue;
+                        }
+                        let key = path.strip_prefix(output.path())?;
+                        let size = path.metadata()?.len();
+                        total += size;
+                        if !old.contains(key) {
+                            changed += size;
+                        }
+                        if position.is_none() {
+                            old.insert(key.to_path_buf());
+                        }
+                    }
+                }
+                println!("contentDefinedPacks={cdc} quartile={position:?} total={total} changed={changed}");
+            }
+        }
+        Ok(())
+    }
 }

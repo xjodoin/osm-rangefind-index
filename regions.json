@@ -5268,6 +5268,8 @@
       ]
     }
   ],
+  "compactSearchV3": true,
+  "autocompleteFstV2": true,
   "statsDriftRatio": 0.1,
   "workerCount": 0,
   "partitionReducerWorkers": 8,

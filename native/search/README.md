@@ -116,6 +116,30 @@ Ten evenly spaced document lookups in Andorra read 7,390 bytes versus
 2,616 because each lookup decodes up to eight rows. Ten consecutive lookups
 read 1,203 bytes versus 2,369. Workload distribution affects transfer costs.
 
+## Experimental lossless address pages
+
+Set `addressPagesV2: true` with grouped documents to opt into
+`docs.pages.encoding = "rfdocpagecols-v2"`. The example builder accepts
+`RF_V2=addressPagesV2`. Deploy a compatible native and WebAssembly reader
+before publishing these pages. Older readers reject the new encoding.
+Unmarked pages, sparse extra records and embedded spatial capsules retain
+the previous encoding. A rollback rebuilds any incompatible generation.
+
+RFPC version 2 keeps the column order and adds four one-byte tags.
+
+| Tag | Exact representation |
+| --- | --- |
+| 8 | Copy the row title to its name or address. |
+| 9 | Form an OSM URL from the literal `https://www.openstreetmap.org/` and the document ID. |
+| 10 | Reconstruct the title or address from the house number and street, optionally prefixed with `unit-`, then append each present city, state, postcode and country separated by a comma and a space. |
+| 11 | Reuse the preceding row's string in the same column for street, suburb, city, district, state, postcode, country, source, category or type. Limited to 4,096 UTF-8 bytes. |
+
+The writer checks the original string byte for byte before substituting a
+tag. Unusual punctuation, leading zeroes, alternative labels and URL
+exceptions survive unchanged. Each page is independently readable. The
+reader reconstructs forward references after decoding their source fields
+while preserving the original object key order.
+
 ## Mixed pages and lossless numeric deltas
 
 Enable `adaptiveDocPages` and `mixedDocPages` with `docPageSize=8` and
@@ -218,3 +242,80 @@ documents carry the indexed tags in that group. Readers verify the geo root
 reference, compressed SHA-256, size and row structure before using it.
 Older readers ignore the optional files. Pass `geoAccessIndex: false` to
 the reader to compare the paths on one shard.
+
+## Comparing search layouts
+
+The following booleans belong to the JSON passed to `rf_search::build`.
+They are off by default. They require compatible readers before publication.
+Build fresh shards for a comparison. Enabling an option does not re-encode a
+reused generation.
+
+| Option | Change | Reader requirement |
+| --- | --- | --- |
+| `adaptivePostings` | Choose gap, run, dense or bit-packed encodings while preserving document order and the original dictionary boundaries | RFPS v6 decoder |
+| `streetPagesV3` | Encode civic rows by street and locality, falling back to v2 where needed | RFPC v3 decoder |
+| `contentDefinedPacks` | Use member checksums to choose stable pack boundaries | Existing pack tables |
+| `addressPagesV2` | Encode repeated address components in grouped primary pages | RFPC address decoder |
+| `adaptiveBitmapsV2` | Choose sparse byte masks when their compressed size beats the dense bitmap | Adaptive filter decoder |
+| `zstdPagesV2` | Choose gzip or dictionary Zstandard per primary page by compressed size | `zstd-pages` |
+| `spatialPagesV2` | Reorder within 96-row windows and map logical IDs to physical rows | `spatial-pages` |
+
+The 8 KiB dictionary in `src/rfpc-v2.dict` comes from the synthetic data in
+`examples/train_dictionary.rs`. Keep its SHA-256 identical to the Rangefind
+reader copy. Changing it requires a new dictionary ID. The global suggestions
+option is separate and documented in [routing](../src/routing/README.md).
+
+Run from the native workspace. Use an absolute path to a gzip JSONL corpus
+with OSM records first, followed by address records. Set `RF_OSM_DOCS` to
+the actual OSM count. The output directories must be empty or absent.
+
+```sh
+export RF_DOC_PAGE_SIZE=8 RF_ADAPTIVE_DOC_PAGES=true
+export RF_MIXED_DOC_PAGES=true RF_NUMERIC_DOC_DELTAS=true
+: "${RF_OSM_DOCS:?}" "${CORPUS:?}" "${OUT:?}"
+cargo build --release --locked -p rf-search --example build
+flags=streetPagesV3,adaptiveBitmapsV2,adaptivePostings,contentDefinedPacks
+RF_V2='' target/release/examples/build "$CORPUS" "$OUT/base"
+RF_V2="$flags,zstdPagesV2" target/release/examples/build "$CORPUS" "$OUT/lean"
+RF_V2="$flags" target/release/examples/build "$CORPUS" "$OUT/simple"
+RF_V2="$flags,zstdPagesV2,spatialPagesV2" target/release/examples/build "$CORPUS" "$OUT/spatial"
+```
+
+Use the matching Rangefind checkout's `scripts/format-bench` to compare
+the resulting directories. The native workspace pins the 1.3.0 reader.
+Run `cargo test --release --locked --test reader --test spatial` to check
+legacy, compact, mixed-generation and spatial hydration. The scheduled
+pipeline calls `enable_compact_search` for new writes when the top-level
+`compactSearchV3` flag is true. It uses the lean flags above and preserves
+explicit per-region settings. Spatial reordering stays off by default.
+
+## Content-defined packs
+
+Set `contentDefinedPacks` on the shard build, or use
+`RF_V2=contentDefinedPacks` with the build example. The default remains
+off. This option works with the existing reader. It changes pack boundaries
+for term and authority directories, external postings, document payloads and
+document value packs. Geographic point packs stay contiguous to preserve
+range coalescing.
+
+Each compressed member contributes its existing SHA-256 checksum as a
+boundary candidate. Larger members get greater weight. The first 16 packs in each stream
+use a 2 MiB cap. Subsequent packs use a 16 MiB cap to limit object counts
+in large shards. A single larger member stays intact. The builder prefers
+cuts after half the cap.
+Pack ordinals remain in the reader tables. A fixed numeric filename prefix
+lets an unchanged pack keep the same key after an earlier split.
+
+Use a complete gzip JSONL file with the OSM rows first. Set `RF_EDIT_CORPUS`
+to that file and `RF_OSM_DOCS` to its OSM row count. From the native
+workspace, compare two full rebuilds of the same shard.
+
+```sh
+cargo test --release --locked -p rf-search --test pack_reuse -- --ignored --nocapture
+```
+
+The benchmark changes a single indexed search name and totals the files
+whose keys change, plus the two public manifests. A first migration will
+replace most packs. Savings apply to subsequent full rebuilds under the
+same prefix. New generation paths still have their own keys. This can
+increase object count, so also compare reader requests and file counts.

@@ -1,4 +1,6 @@
 //! Content-addressed pack and directory writers for the Rangefind wire format.
+#[path = "../../pack_boundary.rs"]
+mod pack_boundary;
 use anyhow::{ensure, Result};
 use libdeflater::{CompressionLvl, Compressor};
 use serde_json::{json, Value};
@@ -75,9 +77,11 @@ pub fn object(base: &Path, name: &str, b: &[u8]) -> Result<(String, String, usiz
     fs::write(path, &data)?;
     Ok((file, digest, data.len()))
 }
+pub(crate) const DEFAULT_PACK_LIMIT: usize = 128 * 1024 * 1024;
 pub struct Packs {
     dir: PathBuf,
     limit: usize,
+    content_defined: bool,
     used: usize,
     hash: Sha256,
     current: Option<BufWriter<File>>,
@@ -107,21 +111,41 @@ impl Packs {
         fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
-            limit: 128 * 1024 * 1024,
+            limit: DEFAULT_PACK_LIMIT,
+            content_defined: false,
             used: 0,
             hash: Sha256::new(),
             current: None,
             table: Vec::new(),
         })
     }
+    pub(crate) fn content_defined(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.limit = 2 * 1024 * 1024;
+            self.content_defined = true;
+        }
+        self
+    }
     fn flush(&mut self) -> Result<()> {
         if let Some(mut writer) = self.current.take() {
             writer.flush()?;
             drop(writer);
             let digest = hex::encode(self.hash.finalize_reset());
-            let name = format!("{:04}.{}.bin.gz", self.table.len(), &digest[..24]);
+            // The ordinal lives in the directory, never in the identity of
+            // a reusable object. Keep the old numeric file shape for GC.
+            let prefix = if self.content_defined {
+                0
+            } else {
+                self.table.len()
+            };
+            let name = format!("{prefix:04}.{}.bin.gz", &digest[..24]);
             fs::rename(self.dir.join(".writing"), self.dir.join(&name))?;
             self.table.push(name);
+            // Retain fine reuse for small regions, but keep the directory
+            // and manifest bounded when indexing whole states or countries.
+            if self.content_defined && self.table.len() == 16 && self.limit == 2 * 1024 * 1024 {
+                self.limit = 16 * 1024 * 1024;
+            }
             self.used = 0;
         }
         Ok(())
@@ -157,6 +181,10 @@ impl Packs {
             hash: Sha256::digest(data).into(),
         };
         self.used += data.len();
+        if self.content_defined && pack_boundary::cut(self.used, data.len(), &ptr.hash, self.limit)
+        {
+            self.flush()?;
+        }
         Ok(ptr)
     }
     pub fn finish(mut self) -> Result<Vec<String>> {
@@ -189,6 +217,10 @@ impl Directory {
             rows: 0,
             page: Vec::new(),
         })
+    }
+    pub(crate) fn content_defined(mut self, enabled: bool) -> Self {
+        self.packs = self.packs.content_defined(enabled);
+        self
     }
     pub fn insert(&mut self, key: &str, bytes: &[u8]) -> Result<Ptr> {
         ensure!(
@@ -254,5 +286,59 @@ mod tests {
         front(&mut out, "a𐐀𐐁", "a𐐀𐐂");
         assert_eq!(&out[..2], &[3, 4]);
         assert_eq!(&out[2..], "𐐂".as_bytes());
+    }
+
+    #[test]
+    fn inserted_member_preserves_following_content_keys_and_pointer_values() -> Result<()> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        let stage = tempfile::tempdir()?;
+        let members: Vec<_> = (0u32..300)
+            .map(|n| Sha256::digest(n.to_le_bytes()).to_vec())
+            .collect();
+        let write = |subdir: &str, insert: bool| -> Result<Vec<String>> {
+            let dir = stage.path().join(subdir);
+            let mut packs = Packs::new(dir.clone())?.content_defined(true);
+            packs.limit = 384;
+            let mut pointers = vec![];
+            for (i, member) in members.iter().enumerate() {
+                if insert && i == 10 {
+                    packs.append(b"This is one inserted member.")?;
+                }
+                pointers.push(packs.append(member)?);
+            }
+            let table = packs.finish()?;
+            for (ptr, expected) in pointers.iter().zip(&members) {
+                let raw = fs::read(dir.join(&table[ptr.pack]))?;
+                assert!(raw.len() <= 384);
+                let range = &raw[ptr.start..ptr.start + ptr.len];
+                assert_eq!(&Sha256::digest(range)[..], &ptr.hash);
+                let mut decoded = vec![];
+                GzDecoder::new(range).read_to_end(&mut decoded)?;
+                assert_eq!(decoded, *expected);
+            }
+            Ok(table)
+        };
+        let before = write("before", false)?;
+        let after = write("after", true)?;
+        let matches = after.iter().filter(|key| before.contains(key)).count();
+        assert!(before.len() > 30 && matches * 10 > before.len() * 9);
+        assert_eq!(after, write("again", true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_packs_keep_ordinals_and_one_object() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut packs = Packs::new(dir.path().to_owned())?.content_defined(true);
+        packs.limit = 16;
+        let first = packs.append(b"larger than the pack cap")?;
+        let second = packs.append(b"larger than the pack cap")?;
+        let table = packs.finish()?;
+        assert_eq!(first.pack, 0);
+        assert_eq!(second.pack, 1);
+        assert_eq!(table[0], table[1]);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
     }
 }

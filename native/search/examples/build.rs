@@ -35,6 +35,24 @@ fn main() -> Result<()> {
     if let Ok(count) = env::var("RF_OSM_DOCS") {
         config["osmDocs"] = json!(count.parse::<u32>()?);
     }
+    if let Ok(list) = env::var("RF_V2") {
+        for flag in list.split(',').filter(|s| !s.is_empty()) {
+            anyhow::ensure!(
+                matches!(
+                    flag,
+                    "adaptivePostings"
+                        | "contentDefinedPacks"
+                        | "streetPagesV3"
+                        | "adaptiveBitmapsV2"
+                        | "zstdPagesV2"
+                        | "addressPagesV2"
+                        | "spatialPagesV2"
+                ),
+                "unknown flag {flag}"
+            );
+            config[flag] = json!(true);
+        }
+    }
     let manifest = rf_search::build(&input, &output, &config)?;
     println!(
         "{} documents, {} terms, {} postings",
