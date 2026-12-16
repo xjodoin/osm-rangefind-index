@@ -7,10 +7,17 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<_> = env::args().collect();
     anyhow::ensure!(
         args.len() >= 4,
-        "usage: build_roads input.osm.pbf output car|bike|foot|all|all-direct [options-json]"
+        "usage: build_roads input.osm.pbf output car|bike|foot|all|all-direct|shared [options-json]"
     );
     let config = serde_json::from_str(args.get(4).map(String::as_str).unwrap_or("{}"))?;
     let output = Path::new(&args[2]);
+    if args[3] == "shared" {
+        println!(
+            "{}",
+            rf_roads::build_shared(args[1].as_ref(), output, &config)?
+        );
+        return Ok(());
+    }
     let all = matches!(args[3].as_str(), "all" | "all-direct");
     let profiles: &[&str] = if all {
         &["car", "bike", "foot"]

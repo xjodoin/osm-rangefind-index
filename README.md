@@ -114,7 +114,11 @@ empty shards.
 Each durable graph is discoverable through `routes/catalog.json`. A catalog
 entry contains its region bbox and ISO metadata, profile, base URL, source
 vintage, route manifest, and exact shared-OSM-node portals to neighboring
-regions. The catalog engine opens regional graphs lazily and crosses borders
+regions. Read the portal descriptor from `index.manifest.portals`. The catalog
+stores it once per graph. Older catalogs can also contain a duplicate at
+`index.portals`. Clients relying solely on that alias must update before
+switching to a compact catalog. The catalog engine opens regional graphs
+lazily and crosses borders
 only where both graphs prove the same OSM node and coordinate; it never
 invents a connection from bbox overlap or proximity.
 

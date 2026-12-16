@@ -105,6 +105,16 @@ impl Layout {
         let mut perm: Vec<_> = (0..n as u32).collect();
         let mut leaves = Vec::new();
         partition(&g.nodes, &mut perm, 0, max, &mut leaves);
+        Self::ordered(g, perm, leaves, fanout, top)
+    }
+    pub(crate) fn ordered(
+        g: &mut Graph,
+        perm: Vec<u32>,
+        leaves: Vec<Range<usize>>,
+        fanout: usize,
+        top: usize,
+    ) -> Self {
+        let n = g.nodes.len();
         let mut ids = vec![0; n];
         for (i, &v) in perm.iter().enumerate() {
             ids[v as usize] = i as u32
@@ -202,6 +212,36 @@ impl Arc {
     }
 }
 
+// Predict consecutive shortcut rows without sorting arcs. A bounded
+// direct-mapped table works for both global and local target IDs.
+// Collisions only affect compression, as every residual is exact.
+struct Predictor(Vec<u32>);
+impl Predictor {
+    fn new(compact: bool) -> Self {
+        Self(if compact { vec![0; 4096] } else { vec![] })
+    }
+    fn row(&mut self, buf: &mut Vec<u8>, edges: &[Arc]) {
+        let mut last = edges.first().map_or(0, |e| e.from);
+        let mut previous_delta = 0;
+        for e in edges {
+            if self.0.is_empty() {
+                e.encode(buf);
+                continue;
+            }
+            buf.z(e.to as i64 - last as i64);
+            last = e.to;
+            let prior = &mut self.0[e.to as usize & 4095];
+            let delta = e.weight as i64 - *prior as i64;
+            buf.z(delta - previous_delta);
+            previous_delta = delta;
+            *prior = e.weight;
+            buf.v((u32::from(e.flags) << 2) | ((e.limit != 0) as u32) << 1 | e.shortcut as u32);
+            if e.limit != 0 {
+                buf.v(e.limit);
+            }
+        }
+    }
+}
 struct Cell {
     globals: Vec<u32>,
     border: Vec<u32>,
@@ -216,9 +256,10 @@ impl Cell {
             self.shortcuts::<MinHeap>(limits)
         }
     }
-    fn encode(&self, level: usize, id: usize) -> Vec<u8> {
+    fn encode(&self, level: usize, id: usize, compact: bool) -> Vec<u8> {
         let mut buf = b"RFRO".to_vec();
-        buf.v(3u32);
+        buf.v(if compact { 4 } else { 3 });
+        let mut predictor = Predictor::new(compact);
         buf.v(level);
         buf.v(id);
         buf.v(self.globals.len());
@@ -230,9 +271,7 @@ impl Cell {
         buf.v(self.arcs.len());
         for range in self.rows.windows(2) {
             buf.v(range[1] - range[0]);
-            for edge in &self.arcs[range[0]..range[1]] {
-                edge.encode(&mut buf)
-            }
+            predictor.row(&mut buf, &self.arcs[range[0]..range[1]]);
         }
         buf
     }
@@ -317,6 +356,7 @@ impl Cell {
 }
 
 pub(crate) struct Hierarchy<'a> {
+    pub compact: bool,
     pub g: &'a Graph,
     pub layout: &'a Layout,
     pub bucket: &'a Bucket,
@@ -385,7 +425,7 @@ impl Hierarchy<'_> {
             arcs: edges,
         };
         if level > 0 {
-            emit(level, id, cell.encode(level, id))?
+            emit(level, id, cell.encode(level, id, self.compact))?
         }
         if let Some(cache) = self.reuse.as_deref_mut() {
             cache.contract(&cell, self.locals, self.limits)
@@ -416,7 +456,8 @@ impl Hierarchy<'_> {
         }
         edges.sort_by_key(|a| a.from);
         let mut buf = b"RFTS".to_vec();
-        buf.v(1u8);
+        buf.v(if self.compact { 2 } else { 1 });
+        let mut predictor = Predictor::new(self.compact);
         buf.v(level);
         buf.v(id);
         let chunks = || edges.chunk_by(|a, b| a.from == b.from);
@@ -429,9 +470,7 @@ impl Hierarchy<'_> {
             buf.v(node - last);
             buf.v(row.len());
             last = node;
-            for edge in row {
-                edge.encode(&mut buf)
-            }
+            predictor.row(&mut buf, row);
         }
         Ok(buf)
     }

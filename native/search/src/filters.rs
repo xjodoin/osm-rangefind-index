@@ -3,7 +3,10 @@
 use crate::binary::{object, Encode, Packs};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 const FIELDS: [&str; 2] = ["category", "type"];
 // Keep a bounded posting list while building rarely tagged detail facets.
 // Publish either every code for a field or none. Older readers may treat a
@@ -70,6 +73,30 @@ impl Filters {
                 postings.add(code, doc);
             }
         }
+    }
+    pub fn detail_masks(&self, group: crate::access::Group) -> Option<HashMap<u32, [u16; 3]>> {
+        // A scalar type code is stored alongside each tagged point.
+        if !self.active[1] {
+            return None;
+        }
+        let mut masks = HashMap::new();
+        for (slot, name) in group.fields.iter().enumerate() {
+            let Some(facet) = self.details.get(name) else {
+                continue;
+            };
+            if facet.count == usize::MAX {
+                return None;
+            }
+            for (&code, docs) in &facet.rows {
+                for &doc in docs {
+                    masks.entry(doc).or_insert([0; 3])[slot] |= 1 << (code - 1);
+                    if masks.len() > crate::access::MAX_ROWS {
+                        return None;
+                    }
+                }
+            }
+        }
+        (!masks.is_empty()).then_some(masks)
     }
     pub fn kind(&self, doc: u32) -> u16 {
         self.codes[doc as usize][1]
@@ -145,7 +172,7 @@ impl Filters {
                 fields[name] = json!({"name":name,"kind":"facet","values":values});
             }
         }
-        for (name, facet) in std::mem::take(&mut self.details) {
+        for (&name, facet) in &self.details {
             if facet.rows.is_empty() {
                 continue;
             }
@@ -154,9 +181,9 @@ impl Filters {
             map[..4].copy_from_slice(b"RFBM");
             map[4..8].copy_from_slice(&1u32.to_le_bytes());
             map[8..12].copy_from_slice(&(total as u32).to_le_bytes());
-            for (code, docs) in facet.rows {
+            for (code, docs) in &facet.rows {
                 map[12..].fill(0);
-                for &doc in &docs {
+                for &doc in docs {
                     map[12 + (doc as usize >> 3)] |= 1 << (doc & 7);
                 }
                 let p = packs.append(&map)?;
@@ -164,6 +191,11 @@ impl Filters {
             }
             fields[name] = json!({"name":name,"kind":"facet","values":values});
         }
+        self.details.retain(|name, _| {
+            crate::access::GROUPS
+                .iter()
+                .any(|g| g.fields.contains(name))
+        });
         let table = packs.finish()?;
         for field in fields.as_object_mut().unwrap().values_mut() {
             for entry in field["values"].as_object_mut().unwrap().values_mut() {
@@ -188,4 +220,28 @@ fn detail_postings_fail_closed_when_a_code_exceeds_the_limit() {
     facet.add(17, 11);
     facet.add(1, 12);
     assert!(facet.rows.is_empty());
+}
+
+#[test]
+fn access_masks_are_complete_or_omitted() {
+    let mut f = Filters::new();
+    f.add([Some(1), Some(7)]);
+    f.detail("wheelchair", &[1, 3], 0);
+    f.detail("toilets_wheelchair", &[16], 0);
+    f.detail("payment_contactless", &[2], 0);
+    assert_eq!(
+        f.detail_masks(crate::access::GROUPS[0]).unwrap()[&0],
+        [5, 32768, 2]
+    );
+    f.detail("delivery", &[1, 2], 0);
+    f.detail("wheelchair", &[17], 0);
+    assert_eq!(
+        f.detail_masks(crate::access::GROUPS[1]).unwrap()[&0],
+        [3, 0, 0]
+    );
+    assert!(f.detail_masks(crate::access::GROUPS[0]).is_none());
+    let mut f = Filters::new();
+    f.add([Some(1), None]);
+    f.detail("wheelchair", &[1], 0);
+    assert!(f.detail_masks(crate::access::GROUPS[0]).is_none());
 }

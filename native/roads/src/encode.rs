@@ -230,10 +230,116 @@ fn width(delta: u32) -> usize {
 fn span(b: [i32; 4], d: usize) -> u32 {
     (b[d + 2] as i64 - b[d] as i64) as u32
 }
-fn leaf(g: &Graph, l: &Layout, id: usize, b: [i32; 4]) -> (Vec<u8>, Vec<u8>) {
+pub(crate) struct SharedBlock {
+    raw_len: usize,
+    compressed: Vec<u8>,
+}
+
+type Mappings<const N: usize> = [Vec<u32>; N];
+
+fn line(g: &Graph, edge: usize) -> (std::borrow::Cow<'_, [Point]>, bool) {
+    let e = &g.edges[edge];
+    let s = &g.segments[e.segment as usize];
+    let raw = g.points(s);
+    let reverse = g.nodes[e.to as usize] < g.nodes[e.from as usize];
+    let points = if reverse != s.reverse {
+        std::borrow::Cow::Owned(raw.iter().rev().copied().collect())
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    (points, reverse)
+}
+
+// RFRP2 has seven independent coordinate streams in one compressed
+// range. Membership only controls shape visibility. Edge access and
+// turn costs are always taken from the selected profile's topology.
+pub(crate) fn shared_geometry<const N: usize>(
+    graphs: &[Graph; N],
+    layouts: &[Layout; N],
+    bits: [u8; N],
+) -> Result<(Vec<SharedBlock>, Mappings<N>)> {
+    let mut c = Compressor::new(CompressionLvl::new(9).unwrap());
+    let mut blocks = Vec::new();
+    let mut mappings = graphs.each_ref().map(|g| vec![0; g.edges.len()]);
+    for id in 0..layouts[0].leaves.len() {
+        let mut keys = HashMap::<Vec<Point>, usize>::new();
+        let mut masks = Vec::<u8>::new();
+        for (i, l) in layouts.iter().enumerate() {
+            for &edge in &l.edge_ids[l.range(id)] {
+                let (points, reverse) = line(&graphs[i], edge as usize);
+                let index = if let Some(&index) = keys.get(points.as_ref()) {
+                    index
+                } else {
+                    let index = keys.len();
+                    keys.insert(points.into_owned(), index);
+                    masks.push(0);
+                    index
+                };
+                masks[index] |= bits[i];
+                mappings[i][edge as usize] = (index as u32) * 2 + reverse as u32;
+            }
+        }
+        let mut lines = vec![Vec::new(); keys.len()];
+        for (points, index) in keys {
+            lines[index] = points;
+        }
+        let mut raw = b"RFRP".to_vec();
+        raw.v(2);
+        raw.v(id);
+        let mut counts = [0u32; N];
+        let mut refs = vec![[0u32; N]; lines.len()];
+        for mask in 1..=7 {
+            let mut stream = Vec::new();
+            let count = masks.iter().filter(|&&m| m == mask).count();
+            if count > 0 {
+                stream.v(count);
+                let mut last = [0, 0];
+                for (j, points) in lines.iter().enumerate() {
+                    if masks[j] != mask {
+                        continue;
+                    }
+                    for (i, n) in counts.iter_mut().enumerate() {
+                        if mask & bits[i] != 0 {
+                            refs[j][i] = *n;
+                            *n += 1;
+                        }
+                    }
+                    stream.v(points.len());
+                    stream.point_delta(points[0], last);
+                    last = points[0];
+                    for pair in points.windows(2) {
+                        stream.point_delta(pair[1], pair[0]);
+                    }
+                }
+            }
+            raw.v(stream.len());
+            raw.extend(stream);
+        }
+        for (i, l) in layouts.iter().enumerate() {
+            for &edge in &l.edge_ids[l.range(id)] {
+                let r = &mut mappings[i][edge as usize];
+                *r = refs[(*r >> 1) as usize][i] * 2 + (*r & 1);
+            }
+        }
+        blocks.push(SharedBlock {
+            raw_len: raw.len(),
+            compressed: gzip(&mut c, &raw)?,
+        });
+    }
+    Ok((blocks, mappings))
+}
+
+fn leaf(
+    g: &Graph,
+    l: &Layout,
+    id: usize,
+    b: [i32; 4],
+    mapping: Option<&[u32]>,
+    compact: bool,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let range = l.leaves[id].clone();
     let mut data = b"RFRC".to_vec();
-    data.v(14);
+    data.v(if compact { 15 } else { 14 });
     data.v(id);
     data.v(range.start);
     data.v(range.len());
@@ -249,6 +355,8 @@ fn leaf(g: &Graph, l: &Layout, id: usize, b: [i32; 4]) -> (Vec<u8>, Vec<u8>) {
     }
     data.v(l.range(id).len());
     let mut polylines = Vec::new();
+    let mut bends = Vec::new();
+    let mut defined = 0;
     let mut geom_ids: HashMap<Vec<Point>, usize> = HashMap::new();
     for node in range.clone() {
         data.v(l.row[node + 1] - l.row[node]);
@@ -285,25 +393,52 @@ fn leaf(g: &Graph, l: &Layout, id: usize, b: [i32; 4]) -> (Vec<u8>, Vec<u8>) {
             if !range.contains(&(e.to as usize)) {
                 data.point_delta(g.nodes[e.to as usize], g.nodes[node])
             }
-            let raw = g.points(s);
-            let reverse = g.nodes[e.to as usize] < g.nodes[node];
-            let reverse_raw = reverse != s.reverse;
-            let reversed;
-            let points = if reverse_raw {
-                reversed = raw.iter().rev().copied().collect::<Vec<_>>();
-                reversed.as_slice()
-            } else {
-                raw
-            };
-            let geom = if let Some(&existing) = geom_ids.get(points) {
+            if let Some(refs) = mapping {
+                data.v(refs[index as usize]);
+                continue;
+            }
+            let (points, reverse) = line(g, index as usize);
+            let geom = if let Some(&existing) = geom_ids.get(points.as_ref()) {
                 existing
             } else {
                 let i = geom_ids.len();
-                geom_ids.insert(points.to_vec(), i);
+                if compact {
+                    let (mut a, mut b) = (g.nodes[node], g.nodes[e.to as usize]);
+                    if reverse {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    ensure!(
+                        points.len() >= 2 && points[0] == a && *points.last().unwrap() == b,
+                        "Shape endpoints differ from topology in cell {id}"
+                    );
+                    // The first occurrence defines the canonical line. Reuse
+                    // the cell coordinates (including the cross-cell endpoint)
+                    // and store only the interior deltas once for all copies.
+                    bends.v(points.len() - 2);
+                    for pair in points[..points.len() - 1].windows(2) {
+                        bends.point_delta(pair[1], pair[0]);
+                    }
+                }
+                geom_ids.insert(points.into_owned(), i);
                 i
             };
-            data.v(geom * 2 + usize::from(reverse))
+            // Back-reference from the current dictionary end. A new
+            // shape and the most recent shape must have distinct codes.
+            if compact {
+                let first = geom == defined;
+                if first {
+                    defined += 1;
+                }
+                let back = if first { 0 } else { defined - geom };
+                data.v(back * 2 + usize::from(reverse));
+            } else {
+                data.v(geom * 2 + usize::from(reverse))
+            }
         }
+    }
+    if compact || mapping.is_some() {
+        data.extend(bends);
+        return Ok((data, Vec::new()));
     }
     polylines.resize(geom_ids.len(), Vec::new());
     for (points, index) in geom_ids {
@@ -322,7 +457,7 @@ fn leaf(g: &Graph, l: &Layout, id: usize, b: [i32; 4]) -> (Vec<u8>, Vec<u8>) {
             geometry.point_delta(pair[1], pair[0])
         }
     }
-    (data, geometry)
+    Ok((data, geometry))
 }
 
 fn portals(out: &Path, g: &Graph, compressor: &mut Compressor) -> Result<(Value, usize)> {
@@ -413,17 +548,98 @@ fn encode_tables(data: &mut Vec<u8>, t: &Tables, buckets: &[Bucket]) {
 }
 pub(crate) fn write(
     out: &Path,
+    g: Graph,
+    mode: &str,
+    config: &Value,
+    pbf_bytes: u64,
+    reuse: Option<&mut PartitionCache>,
+) -> Result<Value> {
+    publish(out, independent(out, g, mode, config, pbf_bytes, reuse)?)
+}
+
+pub(crate) fn independent(
+    out: &Path,
     mut g: Graph,
     mode: &str,
     config: &Value,
     pbf_bytes: u64,
-    mut reuse: Option<&mut PartitionCache>,
+    reuse: Option<&mut PartitionCache>,
 ) -> Result<Value> {
+    let layout = mode_layout(&mut g, config);
+    write_graph(
+        out,
+        g,
+        mode,
+        config,
+        layout,
+        if config["compact"] == true {
+            Encoding::Compact(pbf_bytes, reuse)
+        } else {
+            Encoding::Single(pbf_bytes, reuse)
+        },
+    )
+}
+
+pub(crate) fn compact(
+    out: &Path,
+    mut g: Graph,
+    mode: &str,
+    config: &Value,
+    bytes: u64,
+) -> Result<Value> {
+    let layout = mode_layout(&mut g, config);
+    write_graph(out, g, mode, config, layout, Encoding::Compact(bytes, None))
+}
+
+fn mode_layout(g: &mut Graph, config: &Value) -> Layout {
     let option =
         |key: &str, default: usize| config[key].as_u64().unwrap_or(default as u64) as usize;
     let size = option("leafNodes", 1280).max(64);
     let fanout = option("fanout", 8).clamp(2, 65536);
     let top = option("topMaxCells", 8).max(2);
+    Layout::new(g, size, fanout, top)
+}
+
+enum Encoding<'a> {
+    Compact(u64, Option<&'a mut PartitionCache>),
+    Single(u64, Option<&'a mut PartitionCache>),
+    Shared(&'a [SharedBlock], &'a [u32]),
+}
+
+pub(crate) fn write_layout(
+    out: &Path,
+    g: Graph,
+    mode: &str,
+    config: &Value,
+    layout: Layout,
+    blocks: &[SharedBlock],
+    mapping: &[u32],
+) -> Result<Value> {
+    write_graph(
+        out,
+        g,
+        mode,
+        config,
+        layout,
+        Encoding::Shared(blocks, mapping),
+    )
+}
+
+fn write_graph(
+    out: &Path,
+    mut g: Graph,
+    mode: &str,
+    config: &Value,
+    layout: Layout,
+    encoding: Encoding<'_>,
+) -> Result<Value> {
+    let option =
+        |key: &str, default: usize| config[key].as_u64().unwrap_or(default as u64) as usize;
+    let compact = matches!(encoding, Encoding::Compact(..));
+    let (pbf_bytes, mut reuse, shared) = match encoding {
+        Encoding::Compact(bytes, reuse) | Encoding::Single(bytes, reuse) => (bytes, reuse, None),
+        Encoding::Shared(blocks, mapping) => (0, None, Some((blocks, mapping))),
+    };
     let pack_size = option("packBytes", 2 * 1024 * 1024).max(64 * 1024);
     let pbf_part = option("targetPbfBytesPerShard", 512 * 1024 * 1024).max(1);
     let estimated = (pbf_bytes as usize)
@@ -433,9 +649,13 @@ pub(crate) fn write(
     // coordinates and directed edges in the published order so a changed
     // partition cannot accidentally identify itself as the previous graph.
     let mut source = Sha256::new().chain_update(b"rfroutegraph-v1/leaf-data/");
-    let layout = Layout::new(&mut g, size, fanout, top);
+
     let buckets = buckets(mode, config, &g.tables)?;
-    let shard_count = option("shards", estimated).clamp(1, layout.top_cells());
+    let shard_count = if shared.is_some() {
+        1
+    } else {
+        option("shards", estimated).clamp(1, layout.top_cells())
+    };
     let mut writers = Vec::new();
     for i in 0..shard_count {
         let (id, dir) = if shard_count == 1 {
@@ -457,7 +677,7 @@ pub(crate) fn write(
     directory.v(layout.leaves.len());
     for (id, range) in layout.leaves.iter().enumerate() {
         let b = bounds(g.nodes[range.clone()].iter().copied());
-        let (data, geometry) = leaf(&g, &layout, id, b);
+        let (data, geometry) = leaf(&g, &layout, id, b, shared.map(|(_, refs)| refs), compact)?;
         let w = &mut writers[shard(id)];
         if id % group == 0 {
             w.flush(0)?;
@@ -470,7 +690,28 @@ pub(crate) fn write(
             directory.v(span(b, d))
         }
         directory.v(shard(id));
+        if compact {
+            source.update(&data);
+            let bytes = match reuse.as_deref_mut() {
+                Some(cache) => cache.gzip(&mut c, &data)?,
+                None => gzip(&mut c, &data)?,
+            };
+            let pointer = w.add_compressed(0, data.len(), bytes, Some(id))?;
+            // Both logical columns share a checksummed range. Readers
+            // resolve the alias before scheduling or inflating the member.
+            pointer.encode(&mut directory);
+            pointer.encode(&mut directory);
+            continue;
+        }
         for (stream, raw) in [&data, &geometry].into_iter().enumerate() {
+            if let (1, Some((blocks, _))) = (stream, shared) {
+                let block = &blocks[id];
+                source.update((block.raw_len as u64).to_le_bytes());
+                source.update(Sha256::digest(&block.compressed));
+                w.add_compressed(1, block.raw_len, block.compressed.clone(), Some(id))?
+                    .encode(&mut directory);
+                continue;
+            }
             source.update((raw.len() as u64).to_le_bytes());
             source.update(raw);
             let bytes = match reuse.as_deref_mut() {
@@ -502,6 +743,7 @@ pub(crate) fn write(
     let mut limits = std::mem::take(&mut g.tables.limits);
     for bucket in &buckets {
         let mut h = Hierarchy {
+            compact,
             g: &g,
             layout: &layout,
             bucket,
@@ -553,7 +795,7 @@ pub(crate) fn write(
     root.string(&format!("{:x}", source.finalize()));
     root.v(g.nodes.len());
     root.v(g.edges.len());
-    let fanouts = vec![fanout; layout.widths.len() - 1];
+    let fanouts = vec![layout.fanout; layout.widths.len() - 1];
     root.v(fanouts.len());
     for &w in &fanouts {
         root.v(w)
@@ -584,6 +826,10 @@ pub(crate) fn write(
     let manifest = json!({"format":"rfroutegraph-v1","root":root_file,"profile":mode,"condRules":rules,
        "nodes":g.nodes.len(),"edges":g.edges.len(),"leaves":layout.leaves.len(),"levels":fanouts,
        "buckets":buckets.iter().map(|b|&b.name).collect::<Vec<_>>(),"shards":shard_count,"portals":portals,"portalCandidates":count});
+    Ok(manifest)
+}
+
+pub(crate) fn publish(out: &Path, manifest: Value) -> Result<Value> {
     fs::write(
         out.join("manifest.json.partial"),
         serde_json::to_vec(&manifest)?,

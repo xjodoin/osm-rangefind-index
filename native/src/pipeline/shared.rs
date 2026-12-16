@@ -223,6 +223,12 @@ mod tests {
         store.upload_tree(&uk, CHILD, Tree::SearchMetadata)?;
         crate::gc::assert_reachable(&store, CHILD, &[OWNER, CHILD])?;
         prune_shard(&uk)?;
+        let mut common = None;
+        intersect_facets(&mut common, &uk, &m)?;
+        assert!(common.unwrap().contains_key("category"));
+        let mut invalid = m.clone();
+        invalid["generations"][1]["manifest"] = json!("gen-1/../../manifest.min.json");
+        assert!(intersect_facets(&mut None, &uk, &invalid).is_err());
         store.send(&format!("{OWNER}/manifest.min.json"), b"changed".to_vec())?;
         assert!(verify::inspect(&store, &uk, CHILD, &json!("uk"), false)?);
         if !bench {

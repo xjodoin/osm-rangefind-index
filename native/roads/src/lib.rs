@@ -29,3 +29,5 @@ impl std::error::Error for NoNetwork {}
 pub fn build(pbf: &Path, output: &Path, profile: &str, config: &Value) -> Result<Value> {
     Source::new(pbf, output, 1)?.build(output, profile, config)
 }
+mod shared;
+pub use shared::build_shared;

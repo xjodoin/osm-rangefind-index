@@ -1,3 +1,4 @@
+pub mod access;
 mod analysis;
 pub mod binary;
 mod capsules;

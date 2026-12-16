@@ -189,3 +189,32 @@ permitted after half a target at member hashes divisible by the target
 in bytes divided by 780, and forced at twice the target. This excludes
 pointer table changes. Generation reuse was cheaper for this edit, so
 the writer keeps the existing pack boundaries.
+
+### Sparse place filters
+
+A full build can publish three independent gzip files under
+`geo.fields.location`. Each file lists only points with at least one of its
+three tags. The reader loads just the requested groups and intersects them
+by point before fetching geo pages. Distance and ranking still use the geo
+tree. Each group can fall back to the ordinary columns independently.
+
+| Key | Format | Magic | Facets in mask order |
+| --- | --- | --- | --- |
+| access | rf-access-v1 | RFAX | wheelchair, toilets_wheelchair, payment_contactless |
+| service | rf-service-v1 | RFSV | delivery, takeaway, drive_through |
+| amenity | rf-amenity-v1 | RFAM | internet_access, outdoor_seating, reservation |
+
+All integers are little-endian. The header holds the four magic bytes,
+followed by four 32-bit words for version 1, total geo points, leaf size and
+row count. Each 12-byte row holds a 32-bit zero-based position in the final
+geo tree, three 16-bit masks and a 16-bit scalar type code. Bit zero
+represents facet code one. Zero masks and type code zero indicate missing
+values. Positions are strictly increasing. Divide by the leaf size for the
+leaf index and take the remainder for the ordinal within that leaf.
+
+The builder omits a group when any of its posting lists is incomplete,
+a type is multivalued or too large, no rows qualify, or more than 262,144
+documents carry the indexed tags in that group. Readers verify the geo root
+reference, compressed SHA-256, size and row structure before using it.
+Older readers ignore the optional files. Pass `geoAccessIndex: false` to
+the reader to compare the paths on one shard.

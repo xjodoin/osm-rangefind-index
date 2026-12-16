@@ -239,6 +239,17 @@ impl Points {
             geo["page_format"] = json!("rfgeoleafpage-v2");
             geo["fields"]["location"]["capsules"] = json!({"format":"rfgeocapsule-v1","page_format":"rfgeoleafpage-v2","fields":FIELDS,"rows":points.len()});
         }
+        // Process one group at a time to bound working memory.
+        for group in crate::access::GROUPS {
+            let Some(masks) = filters.detail_masks(group) else {
+                continue;
+            };
+            let rows = points
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| masks.get(&p.doc).map(|&m| (i, m, filters.kind(p.doc))));
+            crate::access::publish(group, dir, &mut geo, rows)?;
+        }
         Ok(geo)
     }
 }

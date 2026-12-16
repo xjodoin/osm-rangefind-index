@@ -283,14 +283,30 @@ fn combined_accessibility_constraints_precede_the_nearest_limit() -> Result<()> 
         } else {
             doc["details"] = json!({"wheelchair":"limited","payment_contactless":"yes"});
         }
+        if matches!(i, 1 | 2 | 200 | 201) {
+            doc["details"]["takeaway"] = json!("yes");
+        }
+        if matches!(i, 3 | 4 | 200 | 201) {
+            doc["details"]["internet_access"] = json!("wlan");
+        }
         docs.push(doc);
     }
     write(&source, &docs)?;
     let mut m = rf_search::build(
         &source,
         &dir,
-        &json!({"docPageSize":8,"adaptiveDocPages":true,"mixedDocPages":true}),
+        &json!({"docPageSize":8,"adaptiveDocPages":true,"mixedDocPages":true,"overrides":{"geoLeafSize":32}}),
     )?;
+    let location = &m["geo"]["fields"]["location"];
+    assert_eq!(location["leaf_size"], 32);
+    assert_eq!(location["access"]["rows"], 256);
+    assert_eq!(location["service"]["rows"], 4);
+    assert_eq!(location["amenity"]["rows"], 4);
+    assert_eq!(
+        location["access"]["root_hash"],
+        location["directory"]["content_hash"]
+    );
+    let access = dir.join(location["access"]["file"].as_str().context("access file")?);
     let file = m["lazy_manifests"]["filter_bitmaps"]
         .as_str()
         .context("bitmap directory")?;
@@ -333,6 +349,22 @@ fn combined_accessibility_constraints_precede_the_nearest_limit() -> Result<()> 
             .map(|hit| hit["id"].clone())
             .collect();
         assert_eq!(ids, [json!("node/201"), json!("node/202")]);
+        let combined = call(
+            &reader,
+            "search",
+            json!({
+                "q":"","size":10,"geo":{"near":{"lat":45.5,"lon":-73.5},"sort":"distance"},
+                "filters":{"facets":{"type":["cafe"],"wheelchair":["yes","designated"],
+                "internet_access":["wlan"],"takeaway":["yes"]}}
+            }),
+        )?;
+        let ids: Vec<_> = combined["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!("node/200"), json!("node/201")]);
         Ok(response["results"]
             .as_array()
             .context("missing hits")?
@@ -343,6 +375,23 @@ fn combined_accessibility_constraints_precede_the_nearest_limit() -> Result<()> 
     assert_eq!(hits[0]["id"], "node/200");
     assert_eq!(hits[1]["id"], "node/201");
     m["lazy_manifests"]["filter_bitmaps"] = Value::Null;
+    fs::write(dir.join("manifest.min.json"), serde_json::to_vec(&m)?)?;
+    assert_eq!(hits, run()?);
+    // Cold readers must fall back to the columns if this optional object
+    // was damaged in transit, removed, or belongs to a previous geo root.
+    let valid = fs::read(&access)?;
+    fs::write(&access, vec![0; valid.len()])?;
+    assert_eq!(hits, run()?);
+    fs::remove_file(&access)?;
+    assert_eq!(hits, run()?);
+    fs::write(&access, valid)?;
+    m["geo"]["fields"]["location"]["access"]["root_hash"] = json!("obsolete");
+    fs::write(dir.join("manifest.min.json"), serde_json::to_vec(&m)?)?;
+    assert_eq!(hits, run()?);
+    m["geo"]["fields"]["location"]
+        .as_object_mut()
+        .unwrap()
+        .remove("access");
     fs::write(dir.join("manifest.min.json"), serde_json::to_vec(&m)?)?;
     assert_eq!(hits, run()?);
     Ok(())

@@ -7,6 +7,12 @@ The caller supplies `portalRegions` as a list of objects with `id` and
 `bbox` in south, west, north, east order. A west longitude greater than
 the east longitude represents antimeridian coverage.
 
+The production pipeline defaults to compact storage for newly built profiles.
+Previously published profiles keep their checkpoints until a normal rebuild.
+Clients need Rangefind 1.2.0 or later to read compact roads. Set
+`roadIndexes.compact` to false to explicitly build the legacy format.
+Direct library calls use the legacy format unless `compact` is true.
+
 For multiple profiles, create one `rf_roads::Source` per region. Pass
 the PBF, an existing private scratch directory and the number of profiles
 still requiring a build. The first call to `source.build` filters ways and
@@ -118,3 +124,75 @@ diff -qr clean update
 The Rust suite covers shared and direct scans, topology, turn restrictions,
 portals and partition reuse. The workspace garbage-collection tests build
 a regional graph and verify reachability of native packs and portal ranges.
+
+## Experimental multi-profile builds
+
+Build an offline regional directory from a single extract in a new or empty
+staging directory. Run the following from `native/`.
+
+```sh
+cargo run -p rf-roads --locked --release --example build_roads -- region.osm.pbf staged/region shared
+```
+
+The final write is one `rfroute-multi-v1` manifest. Its `profiles` map
+contains the `car`, `bike` and `foot` entries. Each profile has its own
+root, turn-expanded network, edge weights, access rules, time buckets,
+portal references and hierarchical shortcuts. A client must select a
+profile explicitly. A partial build cannot be opened as a completed graph.
+Discard failed staging directories before retrying.
+
+The default for this offline command is one manifest and three independent
+routing hierarchies. Extraction, node IDs, traversal order and shortcut
+witnesses are identical to the ordinary `all` build with the same input,
+options and toolchain. Build one profile at a time so the three full graphs
+never need to coexist. The production pipeline still publishes separate
+checkpoints and existing-format graphs.
+
+RFRC 15 stores one geometry dictionary inside each cell. The root's cell
+and geometry pointers are identical. Resolve both with one verified read.
+The low bit of an edge's shape code indicates reversal. The remaining
+bits are a backward distance from the dictionary end. Zero defines a new
+entry, and one reuses the most recent entry. The shape stream after the
+edge rows contains one interior-point count per new shape and signed
+coordinate deltas from its canonical first endpoint. Recover both endpoints
+from the cell, including the explicit far coordinate for a crossing.
+A straight road needs only the zero count. Shapes are shared between
+directed edges and turn copies in a cell. Profiles do not need to fetch
+each other's geometry.
+
+RFRO 4 and RFTS 2 predict costs within one checksummed member. For each
+source row initialize the previous target to the source and the previous
+cost delta to zero. Encode signed target differences in traversal order.
+For target t, subtract the prior cost at slot t modulo 4096 (initially
+zero), then subtract the previous delta in this row. Update the slot with
+the actual cost. Store flags shifted left two bits, a limit-present bit
+and a shortcut bit, followed by the limit ID when present. Decoding
+reconstructs the exact arc order and integer costs, including collisions.
+
+### Optional aligned-cut experiments
+
+Pass `'{"sharedCuts":true}'` to reproduce the older masked layout for
+walking and cycling when their node counts are within a factor of two,
+or `'{"shareCar":true}'` for all three modes. These experiments can change
+which equal-cost path wins and increase traffic on large extracts.
+
+For joint layouts the densest mode picks the median at each spatial cut.
+All copies of a coordinate follow the same branch. When neither axis gives
+a nonempty split for every profile, the builder allows one cell up to twice
+the target size and rejects larger unsplittable cells. Each shared layout
+uses a single shard with multiple bounded packs. Budget memory for all
+jointly partitioned graphs, their edge mappings and compressed shapes while
+building. This mode has no partition cache or incremental publication.
+
+Each RFRP version 2 gzip member covers one leaf. After the magic, version and
+cell ID it has seven length-prefixed byte streams in ascending mask order.
+Driving uses bit 1, cycling bit 2 and walking bit 4. Empty streams have zero
+length. Nonempty streams use the original line count and delta encoding,
+with a fresh coordinate origin. A reader concatenates only streams containing
+its bit. The directed edge references index that filtered list and preserve
+the reversal bit. The mask records shape membership. It never grants access
+to an edge. Identical paths are stored once per leaf and shared by content
+hash. Each profile keeps the existing bounded range and checksum contract.
+
+This layout requires upgraded readers and a separate publication plan for
+joint ownership, cleanup and resume. It is intentionally opt-in.

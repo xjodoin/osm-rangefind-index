@@ -497,6 +497,29 @@ impl Source {
         mode: &str,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value> {
+        let (graph, bytes) = self.graph(mode, config)?;
+        let mut reuse = if self.reuse {
+            std::fs::create_dir_all(output)?;
+            let public = output.canonicalize()?;
+            self.scratch
+                .canonicalize()
+                .ok()
+                .filter(|dir| !dir.starts_with(&public))
+                .map(|dir| crate::overlay::PartitionCache::open(&dir, mode, bytes))
+        } else {
+            None
+        };
+        let manifest = crate::encode::write(output, graph, mode, config, bytes, reuse.as_mut())?;
+        if let Some(cache) = reuse {
+            self.stats = cache.finish();
+        }
+        Ok(manifest)
+    }
+    pub(crate) fn graph(
+        &mut self,
+        mode: &str,
+        config: &serde_json::Value,
+    ) -> Result<(crate::extract::Graph, u64)> {
         ensure!(
             matches!(mode, "car" | "bike" | "foot"),
             "Unknown road profile {mode}"
@@ -529,22 +552,7 @@ impl Source {
         if graph.nodes.len() < 2 || graph.edges.is_empty() {
             return Err(crate::NoNetwork.into());
         }
-        let mut reuse = if self.reuse {
-            std::fs::create_dir_all(output)?;
-            let public = output.canonicalize()?;
-            self.scratch
-                .canonicalize()
-                .ok()
-                .filter(|dir| !dir.starts_with(&public))
-                .map(|dir| crate::overlay::PartitionCache::open(&dir, mode, stamp.0))
-        } else {
-            None
-        };
-        let manifest = crate::encode::write(output, graph, mode, config, stamp.0, reuse.as_mut())?;
-        if let Some(cache) = reuse {
-            self.stats = cache.finish();
-        }
-        Ok(manifest)
+        Ok((graph, stamp.0))
     }
 }
 
@@ -609,6 +617,57 @@ mod tests {
         }
         drop(source);
         assert_eq!(fs::read_dir(&scratch)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn joint_manifest_is_last_and_compact_layout_is_reproducible() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        fs::write(&path, sample(b"residential"))?;
+        let direct = crate::build(&path, &dir.path().join("direct"), "car", &json!({}))?;
+        for (name, config) in [
+            ("compact", json!({})),
+            ("masked", json!({"sharedCuts":true})),
+            ("all", json!({"shareCar":true})),
+        ] {
+            let out = dir.path().join(name);
+            let manifest = crate::build_shared(&path, &out, &config)?;
+            let published: serde_json::Value =
+                serde_json::from_slice(&fs::read(out.join("manifest.json"))?)?;
+            assert_eq!(manifest, published);
+            if name == "masked" {
+                assert_eq!(manifest["profiles"]["car"], direct);
+            }
+            if name == "compact" {
+                let mut expected = direct.clone();
+                let car = &manifest["profiles"]["car"];
+                let mut source = Source::new(&path, dir.path(), 3)?.with_partition_cache();
+                for mode in crate::shared::MODES {
+                    let single = source.build(
+                        &dir.path().join(format!("single-{mode}")),
+                        mode,
+                        &json!({"compact":true}),
+                    )?;
+                    assert_eq!(single, manifest["profiles"][mode]);
+                }
+                assert_ne!(car["root"], direct["root"]);
+                expected["root"] = car["root"].clone();
+                assert_eq!(car, &expected);
+                let repeated = crate::build_shared(&path, &dir.path().join("repeat"), &config)?;
+                assert_eq!(manifest, repeated);
+            }
+            for mode in crate::shared::MODES {
+                let profile = &manifest["profiles"][mode];
+                assert_eq!(profile["profile"], mode);
+                assert!(out.join(profile["root"].as_str().unwrap()).is_file());
+            }
+            assert!(crate::build_shared(&path, &out, &json!({})).is_err());
+        }
+        let out = dir.path().join("missing");
+        fs::write(&path, sample(b"footway"))?;
+        assert!(crate::build_shared(&path, &out, &json!({})).is_err());
+        assert!(!out.join("manifest.json").exists());
         Ok(())
     }
 

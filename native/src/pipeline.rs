@@ -496,7 +496,7 @@ impl Workers<'_, '_> {
             key,
             extract,
             graphs,
-            config,
+            mut config,
         } = input;
         let k = id(region);
         let dir = self.args.work.join("regions").join(k);
@@ -579,6 +579,11 @@ impl Workers<'_, '_> {
                 remove(&data.join("address-candidates.jsonl.gz.meta.json"))?;
                 remove(&data.join("address-candidates.jsonl.gz"))?;
             }
+        }
+        // Apply the new default only to pending builds. Existing fingerprints
+        // and uploaded checkpoints remain valid for both reader formats.
+        if graphs.iter().any(|g| g.build) && config["compact"].is_null() {
+            config["compact"] = json!(true);
         }
         let mut roads = rf_roads::Source::new(
             &source.path,
@@ -669,7 +674,17 @@ impl Job<'_> {
                 if let Some(g) = r["geofabrik"].as_str() {
                     src["url"] = json!(geofabrik_url(g));
                 }
-                let mut v = json!({"region":k,"profile":profile,"base":format!("routes/{profile}/{k}/"),"bbox":r["bbox"],"manifest":row["manifest"],"portals":row["manifest"]["portals"],"source":src,"neighbors":row["neighbors"].as_array().into_iter().flatten().map(id).collect::<Vec<_>>()});
+                // Keep a single portal directory in the embedded manifest.
+                // Both the federated reader and remote GC use this descriptor.
+                let mut v = json!({
+                    "region": k,
+                    "profile": profile,
+                    "base": format!("routes/{profile}/{k}/"),
+                    "bbox": r["bbox"],
+                    "manifest": row["manifest"],
+                    "source": src,
+                    "neighbors": row["neighbors"].as_array().into_iter().flatten().map(id).collect::<Vec<_>>()
+                });
                 for f in ["groups", "countryCodes", "subdivisionCodes"] {
                     if r[f].is_array() {
                         v[f] = r[f].clone();
@@ -1112,11 +1127,24 @@ fn intersect_facets(
         }
     };
     if let Some(rows) = m["generations"].as_array() {
-        for n in 0..rows.len() {
+        for (n, row) in rows.iter().enumerate() {
+            // A pinned sibling has a retained local base. Deltas may use
+            // immutable content hashes instead of generation numbers.
             let name = if n == 0 {
-                "manifest.gen0000.min.json".to_owned()
+                "manifest.gen0000.min.json"
             } else {
-                format!("gen-{n:04}/manifest.min.json")
+                let file = row["manifest"].as_str().context("missing delta manifest")?;
+                let key = file
+                    .strip_prefix("gen-")
+                    .and_then(|s| s.strip_suffix("/manifest.min.json"))
+                    .context("invalid delta manifest")?;
+                ensure!(
+                    !key.is_empty()
+                        && key.bytes().all(|b| b.is_ascii_hexdigit())
+                        && row["path"] == format!("gen-{key}/"),
+                    "inconsistent delta manifest"
+                );
+                file
             };
             retain(&read(&path.join(name))?);
         }
@@ -1800,6 +1828,49 @@ mod tests {
             geofabrik_url("europe/croatia"),
             "https://download.geofabrik.de/europe/croatia/croatia-latest.osm.pbf"
         );
+    }
+
+    #[test]
+    fn catalog_preserves_one_portal_directory_per_profile() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let args = Options::parse_from(["osm-indexer"]);
+        let mut job = Job {
+            args: &args,
+            config: json!({}),
+            regions: vec![json!({"id":"west","bbox":[45.,-74.,46.,-73.]})],
+            profiles: vec!["car".into(), "bike".into(), "foot".into()],
+            root: tmp.path().join("public"),
+            work: tmp.path().join("native-v1"),
+            db: json!({"regions":{"west":{"roadIndexes":{}}}}),
+            store: None,
+            reserve: 0,
+            deadline: None,
+            last_status: None,
+        };
+        for profile in &job.profiles {
+            job.db["regions"]["west"]["roadIndexes"][profile] = json!({
+                "builtFingerprint":"current",
+                "neighbors":[{"id":"east"}],
+                "manifest":{"format":"rfroutegraph-v1","portals":{
+                    "format":"rfrouteportals-v2","file":format!("{profile}.bin"),
+                    "neighbors":{"east":{"count":5}}
+                }}
+            });
+        }
+        job.catalog()?;
+        let catalog = read(&job.root.join("routes/catalog.json"))?;
+        let indexes = catalog["indexes"].as_array().unwrap();
+        assert_eq!(indexes.len(), 3);
+        for (index, profile) in indexes.iter().zip(&job.profiles) {
+            assert_eq!(index["profile"], profile.as_str());
+            assert_eq!(index["neighbors"], json!(["east"]));
+            assert_eq!(
+                index["manifest"],
+                job.db["regions"]["west"]["roadIndexes"][profile]["manifest"]
+            );
+            assert!(index.get("portals").is_none());
+        }
+        Ok(())
     }
 
     #[test]
