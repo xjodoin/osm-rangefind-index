@@ -94,6 +94,7 @@ pub struct Ptr {
     pub len: usize,
     pub raw: usize,
     pub hash: [u8; 32],
+    pub xxh3: u64,
 }
 impl Ptr {
     pub fn encode(&self, b: &mut Vec<u8>, physical: bool) {
@@ -179,6 +180,7 @@ impl Packs {
             len: data.len(),
             raw,
             hash: Sha256::digest(data).into(),
+            xxh3: xxhash_rust::xxh3::xxh3_64(data),
         };
         self.used += data.len();
         if self.content_defined && pack_boundary::cut(self.used, data.len(), &ptr.hash, self.limit)

@@ -15,8 +15,11 @@ sha2 = "0.10"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 lz4_flex = "0.12"
-rangefind = {git = "https://github.com/xjodoin/rangefind", rev="7159605401d928a268a0ec9701e313569dcba3b0",default-features = false, features=["analysis", "authority"]}
+rangefind = { version = "2.0.1", default-features = false, features = ["analysis", "authority"] }
+roaring = "0.11"
+rustc-hash = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tempfile = "3"
 
 [dev-dependencies]
-rangefind = {git = "https://github.com/xjodoin/rangefind", rev="7159605401d928a268a0ec9701e313569dcba3b0",default-features = false, features=["codec"]}
+rangefind = { version = "2.0.1", default-features = false, features = ["codec"] }

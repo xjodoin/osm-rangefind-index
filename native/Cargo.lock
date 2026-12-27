@@ -1257,6 +1257,7 @@ dependencies = [
  "rf-roads",
  "rf-search",
  "roaring",
+ "rustc-hash",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1542,16 +1543,22 @@ dependencies = [
 
 [[package]]
 name = "rangefind"
-version = "1.4.0"
-source = "git+https://github.com/xjodoin/rangefind?rev=7159605401d928a268a0ec9701e313569dcba3b0#7159605401d928a268a0ec9701e313569dcba3b0"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c07b73fc3b3c8e282519b17b6b7855ac38696ae634cfc3238d387490309939a9"
 dependencies = [
+ "bytemuck",
  "flate2",
+ "memchr",
+ "roaring",
+ "rustc-hash",
  "semver",
  "serde_json",
  "sha2",
  "unicode-normalization",
  "unicode-properties",
  "unicode-script",
+ "xxhash-rust",
  "zstd",
 ]
 
@@ -1685,6 +1692,7 @@ dependencies = [
  "osmpbf",
  "rayon",
  "regex",
+ "rustc-hash",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1701,10 +1709,13 @@ dependencies = [
  "libdeflater",
  "lz4_flex",
  "rangefind",
+ "roaring",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "xxhash-rust",
  "zstd",
 ]
 
@@ -2693,6 +2704,12 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"

@@ -2,11 +2,10 @@
 //! rows use exact doc values. Detail postings include every distinct value.
 use crate::binary::{object, Encode, Packs};
 use anyhow::Result;
+use roaring::RoaringBitmap;
+use rustc_hash::FxHashMap;
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 const FIELDS: [&str; 2] = ["category", "type"];
 // Keep a bounded posting list while building rarely tagged detail facets.
 // Publish either every code for a field or none. Older readers may treat a
@@ -74,12 +73,12 @@ impl Filters {
             }
         }
     }
-    pub fn detail_masks(&self, group: crate::access::Group) -> Option<HashMap<u32, [u16; 3]>> {
+    pub fn detail_masks(&self, group: crate::access::Group) -> Option<FxHashMap<u32, [u16; 3]>> {
         // A scalar type code is stored alongside each tagged point.
         if !self.active[1] {
             return None;
         }
-        let mut masks = HashMap::new();
+        let mut masks = FxHashMap::default();
         for (slot, name) in group.fields.iter().enumerate() {
             let Some(facet) = self.details.get(name) else {
                 continue;
@@ -122,7 +121,13 @@ impl Filters {
     pub fn summaries(&self) -> bool {
         self.words != [0, 0]
     }
-    pub fn publish(&mut self, dir: &Path, manifest: &mut Value, adaptive: bool) -> Result<()> {
+    pub fn publish(
+        &mut self,
+        dir: &Path,
+        manifest: &mut Value,
+        adaptive: bool,
+        roaring_v3: bool,
+    ) -> Result<()> {
         let mut packs = Packs::new(dir.join("filter-bitmaps/packs"))?;
         let mut fields = json!({});
         let mut filters = vec![];
@@ -147,25 +152,44 @@ impl Filters {
             self.top[i] = selected.iter().map(|&code| code as u16).collect();
             let mut indices = vec![None; size];
             let mut values = json!({});
-            // Keep each set of working bitmaps within 32 MiB.
-            let bytes = total.div_ceil(8) + 12;
-            for batch in selected.chunks((32 * 1024 * 1024 / bytes).max(1)) {
-                let mut maps = vec![vec![0u8; bytes]; batch.len()];
-                for (j, &code) in batch.iter().enumerate() {
+            if roaring_v3 {
+                // Build Roaring bitmaps directly with zero dense byte allocation.
+                let mut maps: Vec<RoaringBitmap> =
+                    (0..selected.len()).map(|_| RoaringBitmap::new()).collect();
+                for (j, &code) in selected.iter().enumerate() {
                     indices[code] = Some(j);
-                    maps[j][..4].copy_from_slice(b"RFBM");
-                    maps[j][4..8].copy_from_slice(&1u32.to_le_bytes());
-                    maps[j][8..12].copy_from_slice(&(total as u32).to_le_bytes());
                 }
                 for (doc, codes) in self.codes.iter().enumerate() {
                     if let Some(j) = indices[codes[i] as usize] {
-                        maps[j][12 + (doc >> 3)] |= 1 << (doc & 7);
+                        maps[j].insert(doc as u32);
                     }
                 }
-                for (j, &code) in batch.iter().enumerate() {
+                for (j, &code) in selected.iter().enumerate() {
                     indices[code] = None;
-                    let p = write_bitmap(&mut packs, &maps[j], adaptive)?;
+                    let p = write_roaring_bitmap_v3(&mut packs, total as u32, &maps[j])?;
                     values[code.to_string()] = json!({"count":counts[code],"packIndex":p.pack,"offset":p.start,"length":p.len,"physicalLength":p.len,"logicalLength":p.raw,"checksum":{"algorithm":"sha256","value":hex::encode(p.hash)}});
+                }
+            } else {
+                // Keep each set of working bitmaps within 32 MiB.
+                let bytes = total.div_ceil(8) + 12;
+                for batch in selected.chunks((32 * 1024 * 1024 / bytes).max(1)) {
+                    let mut maps = vec![vec![0u8; bytes]; batch.len()];
+                    for (j, &code) in batch.iter().enumerate() {
+                        indices[code] = Some(j);
+                        maps[j][..4].copy_from_slice(b"RFBM");
+                        maps[j][4..8].copy_from_slice(&1u32.to_le_bytes());
+                        maps[j][8..12].copy_from_slice(&(total as u32).to_le_bytes());
+                    }
+                    for (doc, codes) in self.codes.iter().enumerate() {
+                        if let Some(j) = indices[codes[i] as usize] {
+                            maps[j][12 + (doc >> 3)] |= 1 << (doc & 7);
+                        }
+                    }
+                    for (j, &code) in batch.iter().enumerate() {
+                        indices[code] = None;
+                        let p = write_bitmap(&mut packs, &maps[j], adaptive)?;
+                        values[code.to_string()] = json!({"count":counts[code],"packIndex":p.pack,"offset":p.start,"length":p.len,"physicalLength":p.len,"logicalLength":p.raw,"checksum":{"algorithm":"sha256","value":hex::encode(p.hash)}});
+                    }
                 }
             }
             if size > 1 {
@@ -177,17 +201,29 @@ impl Filters {
                 continue;
             }
             let mut values = json!({});
-            let mut map = vec![0u8; total.div_ceil(8) + 12];
-            map[..4].copy_from_slice(b"RFBM");
-            map[4..8].copy_from_slice(&1u32.to_le_bytes());
-            map[8..12].copy_from_slice(&(total as u32).to_le_bytes());
-            for (code, docs) in &facet.rows {
-                map[12..].fill(0);
-                for &doc in docs {
-                    map[12 + (doc as usize >> 3)] |= 1 << (doc & 7);
+            if roaring_v3 {
+                let mut bitmap = RoaringBitmap::new();
+                for (code, docs) in &facet.rows {
+                    bitmap.clear();
+                    for &doc in docs {
+                        bitmap.insert(doc);
+                    }
+                    let p = write_roaring_bitmap_v3(&mut packs, total as u32, &bitmap)?;
+                    values[code.to_string()] = json!({"count":docs.len(),"packIndex":p.pack,"offset":p.start,"length":p.len,"physicalLength":p.len,"logicalLength":p.raw,"checksum":{"algorithm":"sha256","value":hex::encode(p.hash)}});
                 }
-                let p = write_bitmap(&mut packs, &map, adaptive)?;
-                values[code.to_string()] = json!({"count":docs.len(),"packIndex":p.pack,"offset":p.start,"length":p.len,"physicalLength":p.len,"logicalLength":p.raw,"checksum":{"algorithm":"sha256","value":hex::encode(p.hash)}});
+            } else {
+                let mut map = vec![0u8; total.div_ceil(8) + 12];
+                map[..4].copy_from_slice(b"RFBM");
+                map[4..8].copy_from_slice(&1u32.to_le_bytes());
+                map[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+                for (code, docs) in &facet.rows {
+                    map[12..].fill(0);
+                    for &doc in docs {
+                        map[12 + (doc as usize >> 3)] |= 1 << (doc & 7);
+                    }
+                    let p = write_bitmap(&mut packs, &map, adaptive)?;
+                    values[code.to_string()] = json!({"count":docs.len(),"packIndex":p.pack,"offset":p.start,"length":p.len,"physicalLength":p.len,"logicalLength":p.raw,"checksum":{"algorithm":"sha256","value":hex::encode(p.hash)}});
+                }
             }
             fields[name] = json!({"name":name,"kind":"facet","values":values});
         }
@@ -205,7 +241,9 @@ impl Filters {
         let meta = json!({"format":"rffilterbitmap-v1","storage":"range-pack-v1","compression":"gzip-member","fields":fields,"packs":table});
         let (file, _, _) = object(dir, "filter-bitmaps/manifest", &serde_json::to_vec(&meta)?)?;
         manifest["lazy_manifests"]["filter_bitmaps"] = json!(file);
-        if adaptive {
+        if roaring_v3 {
+            manifest["features"]["roaringBitmapsV3"] = json!(true);
+        } else if adaptive {
             manifest["features"]["adaptiveBitmapsV2"] = json!(true);
         }
         manifest["features"]["filterBitmaps"] = json!(true);
@@ -247,6 +285,19 @@ fn access_masks_are_complete_or_omitted() {
     f.add([Some(1), None]);
     f.detail("wheelchair", &[1], 0);
     assert!(f.detail_masks(crate::access::GROUPS[0]).is_none());
+}
+
+fn write_roaring_bitmap_v3(
+    packs: &mut Packs,
+    total: u32,
+    bitmap: &RoaringBitmap,
+) -> Result<crate::binary::Ptr> {
+    let mut out = Vec::with_capacity(12 + bitmap.serialized_size());
+    out.extend_from_slice(b"RFBM");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&total.to_le_bytes());
+    bitmap.serialize_into(&mut out)?;
+    packs.append(&out)
 }
 
 /// Independent decisions keep dense bitsets as-is. For sparse sets store

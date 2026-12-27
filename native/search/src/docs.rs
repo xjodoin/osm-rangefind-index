@@ -3,10 +3,10 @@ use crate::binary::{object, Directory, Encode, Packs, Ptr};
 use crate::page_compression::{Batch, Pool};
 use anyhow::{Context, Result};
 use flate2::{write::GzEncoder, Compression};
+use rustc_hash::FxHashMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -925,7 +925,7 @@ impl Store {
 
 #[derive(Default)]
 struct Facet {
-    lookup: HashMap<String, u32>,
+    lookup: FxHashMap<String, u32>,
     values: Vec<(String, u32)>,
     offsets: Vec<u32>,
     data: Vec<u8>,
@@ -1127,27 +1127,40 @@ impl Columns {
         self.start += count;
         Ok(())
     }
-    pub fn finish(mut self, dir: &Path, manifest: &mut Value) -> Result<()> {
+    pub fn finish(mut self, dir: &Path, manifest: &mut Value, v2_manifest: bool) -> Result<()> {
         self.flush()?;
         let packs = self.packs.finish()?;
         self.sorted.finish(dir, manifest)?;
-        let mut checksums = Vec::new();
-        for chunk in self.chunks.iter().flatten() {
-            checksums.extend(chunk.ptr.hash);
-        }
-        let digest = hex::encode(Sha256::digest(&checksums));
-        let rows = format!("doc-values/checksums.{}.bin", &digest[..24]);
-        fs::write(dir.join(&rows), checksums)?;
         let mut bytes = b"RFVM".to_vec();
-        bytes.seq(&[1, CHUNK, CHUNK, self.start]);
-        for s in [
-            "range-pack-v1",
-            "gzip-member",
-            "rfdocvalues-v1",
-            &rows,
-            "sha256",
-        ] {
-            bytes.text(s);
+        if v2_manifest {
+            bytes.seq(&[2, CHUNK, CHUNK, self.start]);
+            for s in [
+                "range-pack-v1",
+                "gzip-member",
+                "rfdocvalues-v1",
+                "",
+                "xxh3-64",
+            ] {
+                bytes.text(s);
+            }
+        } else {
+            let mut checksums = Vec::new();
+            for chunk in self.chunks.iter().flatten() {
+                checksums.extend(chunk.ptr.hash);
+            }
+            let digest = hex::encode(Sha256::digest(&checksums));
+            let rows = format!("doc-values/checksums.{}.bin", &digest[..24]);
+            fs::write(dir.join(&rows), checksums)?;
+            bytes.seq(&[1, CHUNK, CHUNK, self.start]);
+            for s in [
+                "range-pack-v1",
+                "gzip-member",
+                "rfdocvalues-v1",
+                &rows,
+                "sha256",
+            ] {
+                bytes.text(s);
+            }
         }
         bytes.var(packs.len());
         for file in &packs {
@@ -1177,6 +1190,10 @@ impl Columns {
                 offset = c.ptr.start as i32;
                 bytes.var(c.ptr.len);
                 bytes.push(c.width);
+                if v2_manifest {
+                    bytes.var(c.ptr.raw);
+                    bytes.extend(c.ptr.xxh3.to_le_bytes());
+                }
             }
             if !facet {
                 bytes.push(1);
@@ -1200,6 +1217,9 @@ impl Columns {
         }
         let (file, _, _) = object(dir, "doc-values/manifest", &bytes)?;
         manifest["lazy_manifests"]["doc_values_v2"] = json!(file);
+        if v2_manifest {
+            manifest["features"]["docValueManifestV2"] = json!(true);
+        }
         let mut dict = Directory::new(dir.join("facets"))?;
         let mut keys = FACETS;
         keys.sort_unstable();

@@ -1,8 +1,9 @@
 use crate::source::{Kind, Reader};
 use crate::{profile::*, turns};
 use anyhow::{ensure, Result};
+use rustc_hash::FxHashMap as HashMap;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 pub(crate) type Point = [i32; 2];
 pub(crate) const NONE: u32 = u32::MAX;
 
@@ -71,7 +72,7 @@ fn merge_penalties(nodes: &mut [Node], d: usize) {
         .filter(|&i| nodes[i].penalty[d] > 0)
         .collect();
     order.sort_unstable_by_key(|&i| (std::cmp::Reverse(nodes[i].penalty[d]), i));
-    let mut grid: HashMap<(i32, i32), Vec<Point>> = HashMap::new();
+    let mut grid: HashMap<(i32, i32), Vec<Point>> = HashMap::default();
     for i in order {
         let p = nodes[i].point;
         let (x, y) = (p[0].div_euclid(5000), p[1].div_euclid(5000));
@@ -216,7 +217,7 @@ pub(crate) fn extract(reader: &mut Reader, mode: &str, config: &Value) -> Result
     let mut junctions = Vec::new();
     let mut ways = Vec::new();
     let mut rules = Vec::new();
-    let mut routes: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+    let mut routes: HashMap<i64, Vec<(String, String)>> = HashMap::default();
     // First pass retains compact way attributes, node ids and relations.
 
     reader.ways(|kind, id, links, t| {
@@ -294,7 +295,7 @@ pub(crate) fn extract(reader: &mut Reader, mode: &str, config: &Value) -> Result
         };
         ids.len()
     ];
-    let mut exit_refs = HashMap::new();
+    let mut exit_refs = HashMap::default();
     let mut current = 0;
     let mut previous = i64::MIN;
 
@@ -328,7 +329,7 @@ pub(crate) fn extract(reader: &mut Reader, mode: &str, config: &Value) -> Result
         },
         &ids,
     )?;
-    let mut exits = HashMap::new();
+    let mut exits = HashMap::default();
     let mut node_ids = Vec::new();
     // Both tables are sorted, so promote junctions with one merge pass.
     let mut i = 0;
@@ -401,7 +402,7 @@ pub(crate) fn extract(reader: &mut Reader, mode: &str, config: &Value) -> Result
         }
         segment.clear();
         let is_link = classes(mode)[road.class as usize].0.ends_with("_link");
-        let empty = HashMap::new();
+        let empty = HashMap::default();
         for id in sequence {
             let n = node(*id);
             if !n.found || n.blocked {

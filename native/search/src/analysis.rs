@@ -3,8 +3,9 @@ use rangefind::authority::{
     authority_keys_for_value, suggest_key, AuthorityKeyKind, AuthorityKeyOptions,
     AuthorityNormalizer,
 };
+use rustc_hash::FxHashMap;
 use serde_json::Value;
-use std::{borrow::Cow, collections::HashMap};
+use std::borrow::Cow;
 
 pub const FIELD_NAMES: [&str; 4] = ["title", "aliases", "address", "body"];
 const PATHS: [&str; 4] = ["search_name", "aliases", "address_search", "body"];
@@ -82,9 +83,9 @@ impl Terms {
         let lengths = std::array::from_fn(|i| runs[i].iter().map(Vec::len).sum::<usize>() as u64);
         Self { runs, lengths }
     }
-    pub fn scores(self, avg: [f64; 4]) -> HashMap<String, u32> {
-        let mut primary = HashMap::new();
-        let mut body = HashMap::new();
+    pub fn scores(self, avg: [f64; 4]) -> FxHashMap<String, u32> {
+        let mut primary = FxHashMap::default();
+        let mut body = FxHashMap::default();
         for (i, parts) in self.runs.into_iter().enumerate() {
             let (weight, b) = PARAMS[i];
             let norm = 1. - b + b * (self.lengths[i] as f64 / avg[i].max(1.));
@@ -117,8 +118,8 @@ impl Terms {
             .collect()
     }
 }
-pub fn authority(doc: &Value) -> HashMap<String, u32> {
-    let mut out = HashMap::<String, u32>::new();
+pub fn authority(doc: &Value) -> FxHashMap<String, u32> {
+    let mut out = FxHashMap::<String, u32>::default();
     let mut add = |key, weight| {
         let score = out.entry(key).or_default();
         *score = (*score).max(weight);

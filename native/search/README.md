@@ -282,12 +282,14 @@ RF_V2="$flags,zstdPagesV2,spatialPagesV2" target/release/examples/build "$CORPUS
 ```
 
 Use the matching Rangefind checkout's `scripts/format-bench` to compare
-the resulting directories. The native workspace pins the 1.4.0 reader.
-Run `cargo test --release --locked --test reader --test spatial` to check
-legacy, compact, mixed-generation and spatial hydration. The scheduled
-pipeline calls `enable_compact_search` for new writes when the top-level
-`compactSearchV3` flag is true. It uses the lean flags above and preserves
-explicit per-region settings. Spatial reordering stays off by default.
+the resulting directories. The native workspace pins Rangefind `2.0.1` from
+crates.io. Run `cargo test --release --locked --test reader --test spatial` to
+check legacy, compact 1.3, Rangefind 2.0 (`RFBM` v3 Roaring bitmaps +
+`rfdvm-v2` inline `xxh3-64` doc-value manifests), mixed-generation, and spatial
+hydration. The scheduled pipeline calls `enable_rangefind_v2_search` for new
+writes when `compactSearchV4` is true (falling back to `enable_compact_search`
+when only `compactSearchV3` is true) and preserves explicit per-region
+settings. Spatial reordering stays off by default.
 
 ## Content-defined packs
 

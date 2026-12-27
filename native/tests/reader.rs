@@ -72,11 +72,13 @@ fn search_and_update() -> Result<()> {
     fresh[1]["search_name"] = json!("Bistro Bleu");
     fresh.push(json!({"name":"Townsville","search_name":"Townsville","id":"node/new","category":"place","type":"city"}));
     write(&path("fresh"), &fresh)?;
-    for (layout, mixed, compact, upgrade) in [
-        ("flat", false, false, false),
-        ("mixed", true, false, false),
-        ("upgrade", true, false, true),
-        ("compact", true, true, true),
+    for (layout, mixed, compact, v2, upgrade, upgrade_v2) in [
+        ("flat", false, false, false, false, false),
+        ("mixed", true, false, false, false, false),
+        ("upgrade", true, false, false, true, false),
+        ("compact", true, true, false, true, false),
+        ("upgrade-v2", true, true, false, true, true),
+        ("v2", true, true, true, true, true),
     ] {
         let base = path(layout);
         let updated = path(&format!("updated-{layout}"));
@@ -88,7 +90,9 @@ fn search_and_update() -> Result<()> {
             config["numericDocDeltas"] = json!(true);
             config["osmDocs"] = json!(1003);
         }
-        if compact {
+        if v2 {
+            rf_search::enable_rangefind_v2_search(&mut config);
+        } else if compact {
             rf_search::enable_compact_search(&mut config);
         }
         let m = rf_search::build(&path("old"), &base, &config)?;
@@ -97,9 +101,38 @@ fn search_and_update() -> Result<()> {
             assert_eq!(m["docs"]["pages"]["encoding"], "rfdocpagecols-v3");
             assert_eq!(m["docs"]["pages"]["compression"], "gzip-or-zstd-v2");
         }
+        if v2 {
+            assert_eq!(m["features"]["roaringBitmapsV3"], true);
+            assert_eq!(m["features"]["docValueManifestV2"], true);
+            let full_manifest: Value =
+                serde_json::from_slice(&fs::read(base.join("manifest.json"))?)?;
+            let sidecars = full_manifest["object_store"]["pack_table"]["docValueSidecars"]
+                .as_array()
+                .expect("docValueSidecars array");
+            assert!(
+                sidecars
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.contains("checksums."))),
+                "unexpected rfdvm-v1 checksum sidecar in pack_table: {sidecars:?}"
+            );
+            let dv_dir = base.join("doc-values");
+            for entry in fs::read_dir(&dv_dir)? {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.starts_with("checksums."),
+                    "unexpected rfdvm-v1 checksum sidecar: {name}"
+                );
+            }
+        }
         assert_eq!(
             m["min_rangefind_version"].as_str(),
-            compact.then_some("1.3.0")
+            if v2 {
+                Some("2.0.1")
+            } else if compact {
+                Some("1.3.0")
+            } else {
+                None
+            }
         );
         assert_eq!(m["meta"]["region"], "example");
         assert_eq!(m["geo"]["fields"]["location"]["levels"], 2);
@@ -166,7 +199,9 @@ fn search_and_update() -> Result<()> {
             json!({"q":"cafe","lat":45.5,"lon":-73.5,"limit":3}),
         )?;
         assert_eq!(osm["results"][0]["id"], "node/2");
-        if upgrade {
+        if upgrade_v2 {
+            rf_search::enable_rangefind_v2_search(&mut config);
+        } else if upgrade {
             rf_search::enable_compact_search(&mut config);
         }
         rf_search::update(&base, &path("old"), &path("fresh"), &updated, &config)?;
@@ -174,7 +209,13 @@ fn search_and_update() -> Result<()> {
             let manifest: Value = serde_json::from_slice(&fs::read(updated.join(file))?)?;
             assert_eq!(
                 manifest["min_rangefind_version"].as_str(),
-                upgrade.then_some("1.3.0")
+                if upgrade_v2 {
+                    Some("2.0.1")
+                } else if upgrade {
+                    Some("1.3.0")
+                } else {
+                    None
+                }
             );
         }
         let reader = open(&updated)?;

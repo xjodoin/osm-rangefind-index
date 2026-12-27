@@ -916,10 +916,12 @@ impl Workers<'_, '_> {
             config["mixedDocPages"] = json!(true);
             config["numericDocDeltas"] = json!(true);
             // Apply format preferences only after validating the checkpoint.
-            // The 1.3 reader can combine legacy bases and compact deltas.
-            // Do not change the corpus fingerprint or force completed shards
-            // through another build just to migrate their storage.
-            if self.lock().config["compactSearchV3"] == true {
+            // Rangefind 2.0 readers combine legacy bases, compact 1.3 deltas,
+            // and v2 generations. Do not change the corpus fingerprint or force
+            // completed shards through another build just to migrate storage.
+            if self.lock().config["compactSearchV4"] == true {
+                rf_search::enable_rangefind_v2_search(&mut config);
+            } else if self.lock().config["compactSearchV3"] == true {
                 rf_search::enable_compact_search(&mut config);
             }
             config["privateIdMap"] = json!(self.store.is_some());
@@ -1168,10 +1170,12 @@ impl Job<'_> {
         let mut first = Value::Null;
         let mut shared_key = None;
         let mut compact_shard = false;
+        let mut v2_shard = false;
         let mut facets = None;
         for (r, path) in self.regions.iter().zip(paths) {
             let k = id(r);
             let m = read(&path.join("manifest.min.json"))?;
+            v2_shard |= rf_search::requires_v2_reader(&m);
             compact_shard |= rf_search::requires_compact_reader(&m);
             intersect_facets(&mut facets, path, &m)?;
             if k == "united-kingdom"
@@ -1290,7 +1294,9 @@ impl Job<'_> {
         root.as_object_mut()
             .unwrap()
             .extend(blocks.as_object().context("bad routing cache")?.clone());
-        if compact_shard || (compact_prefixes && root["suggest_routing"].is_object()) {
+        if v2_shard {
+            root["min_rangefind_version"] = json!(rf_search::RANGEFIND_V2_READER);
+        } else if compact_shard || (compact_prefixes && root["suggest_routing"].is_object()) {
             root["min_rangefind_version"] = json!(rf_search::COMPACT_READER);
         }
         Ok(root)
@@ -1924,7 +1930,7 @@ mod tests {
         ];
         let mut job = Job {
             args: &args,
-            config: json!({"compactSearchV3":true}),
+            config: json!({"compactSearchV3":true,"compactSearchV4":true}),
             regions: regions.clone(),
             profiles: vec![],
             root: args.work.join("public"),
@@ -1985,7 +1991,7 @@ mod tests {
         job.args = &finalize;
         job.execute()?;
         let root = read(&job.root.join("manifest.min.json"))?;
-        assert_eq!(root["min_rangefind_version"], "1.3.0");
+        assert_eq!(root["min_rangefind_version"], "2.0.1");
         assert_eq!(root["total"], 20);
         assert_eq!(root["shards"][0]["id"], "west");
         assert_eq!(root["shards"][1]["id"], "east");

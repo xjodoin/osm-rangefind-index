@@ -17,7 +17,7 @@ redirects logs before handing control to the executable.
 ## Setup
 
 Build with stable Rust and a C toolchain for bundled SQLite and libdeflate.
-The lockfile pins the Rangefind 1.4.0 Rust reader and analysis code.
+The lockfile pins the Rangefind 2.0.1 Rust reader and analysis code from crates.io.
 
 ```sh
 cargo build --locked --release --manifest-path native/Cargo.toml
@@ -281,14 +281,15 @@ details on selection. Full records remain the reader default. Scattered
 full reads can cost more. The [benchmarks](native/search/BENCHMARKS.md)
 include both access patterns. Regions with spatial capsules keep dense records.
 
-New compact manifests declare `min_rangefind_version` as `1.3.0`. Rangefind 1.4.0 and later check this field before reading the root or a regional index and report the required upgrade. Unmarked indexes keep their previous behavior.
+New Rangefind 2.0 manifests (`compactSearchV4`) declare `min_rangefind_version` as `2.0.1` (while `compactSearchV3`-only manifests declare `1.3.0`). Rangefind 1.4.0 and later check this field before reading the root or a regional index and report the required upgrade. Unmarked indexes keep their previous behavior.
 
-**Upgrade browser, mobile and native readers to Rangefind 1.3.0 before
-publishing new search data.** The checked-in configuration enables
-`compactSearchV3` for future regional writes and `autocompleteFstV2` for
-the next global suggestions rebuild. A 1.2.0 client can open a manifest but
-fail on its first query with `Unsupported Rangefind doc page encoding
-rfdocpagecols-v3.` Update the library and serve matching Wasm assets.
+**Upgrade browser, mobile and native readers to Rangefind 2.0.1 before
+publishing new `compactSearchV4` search data.** The checked-in configuration enables
+`compactSearchV4` (Roaring `RFBM` v3 filter bitmaps and `rfdvm-v2` inline `xxh3-64`
+doc-value manifests, eliminating the separate checksum sidecar RTT),
+`compactSearchV3` for legacy fallback, and `autocompleteFstV2` for
+the next global suggestions rebuild. Older 1.x readers cannot parse `RFBM` v3 or
+`rfdvm-v2` objects. Update the library and serve matching Wasm assets.
 
 The format switches sit outside the regional corpus identity. Completed
 shards keep their checkpoints. A new generation may use the compact format

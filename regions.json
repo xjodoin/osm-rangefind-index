@@ -5269,6 +5269,7 @@
     }
   ],
   "compactSearchV3": true,
+  "compactSearchV4": true,
   "autocompleteFstV2": true,
   "statsDriftRatio": 0.1,
   "workerCount": 0,

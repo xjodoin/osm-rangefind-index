@@ -9,10 +9,10 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use libdeflater::{CompressionLvl, Compressor};
+use rustc_hash::FxHashMap as HashMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -315,7 +315,7 @@ pub(crate) fn shared_geometry<const N: usize>(
     let mut blocks = Vec::new();
     let mut mappings = graphs.each_ref().map(|g| vec![0; g.edges.len()]);
     for id in 0..layouts[0].leaves.len() {
-        let mut keys = HashMap::<Vec<Point>, usize>::new();
+        let mut keys = HashMap::<Vec<Point>, usize>::default();
         let mut masks = Vec::<u8>::new();
         for (i, l) in layouts.iter().enumerate() {
             for &edge in &l.edge_ids[l.range(id)] {
@@ -410,7 +410,7 @@ fn leaf(
     let mut polylines = Vec::new();
     let mut bends = Vec::new();
     let mut defined = 0;
-    let mut geom_ids: HashMap<Vec<Point>, usize> = HashMap::new();
+    let mut geom_ids: HashMap<Vec<Point>, usize> = HashMap::default();
     for node in range.clone() {
         data.v(l.row[node + 1] - l.row[node]);
         for &index in &l.edge_ids[l.row[node] as usize..l.row[node + 1] as usize] {

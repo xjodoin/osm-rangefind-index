@@ -181,8 +181,13 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         manifest["features"]["docPages"] = json!(true);
         manifest["features"]["denseDocPointers"] = json!(false);
     }
-    columns.finish(output, &mut manifest)?;
-    filters.publish(output, &mut manifest, config["adaptiveBitmapsV2"] == true)?;
+    columns.finish(output, &mut manifest, config["docValueManifestV2"] == true)?;
+    filters.publish(
+        output,
+        &mut manifest,
+        config["adaptiveBitmapsV2"] == true,
+        config["roaringBitmapsV3"] == true,
+    )?;
     let size = config["overrides"]["geoLeafSize"].as_u64().unwrap_or(512) as usize;
     let capsules = config["overrides"]["geoCapsules"]
         .as_bool()
@@ -218,8 +223,8 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         content_defined,
     )?;
     stage.close()?;
-    if requires_compact_reader(&manifest) {
-        manifest["min_rangefind_version"] = json!(COMPACT_READER);
+    if let Some(version) = required_reader_version(&manifest) {
+        manifest["min_rangefind_version"] = json!(version);
     }
     let mut full = manifest.clone();
     // The object collector cannot inspect transitive references inside
@@ -295,9 +300,28 @@ pub fn enable_compact_search(config: &mut Value) {
     }
 }
 
+/// Use the Rangefind 2.0 storage policy for newly encoded data only:
+/// adds `RFBM` v3 Roaring bitmaps and `rfdvm-v2` inline `xxh3-64` doc-value
+/// manifests on top of the compact 1.3 layout.
+pub fn enable_rangefind_v2_search(config: &mut Value) {
+    enable_compact_search(config);
+    for flag in ["roaringBitmapsV3", "docValueManifestV2"] {
+        if config[flag].is_null() {
+            config[flag] = json!(true);
+        }
+    }
+}
+
 /// The minimum is a property of the serialized layout, not the writer build.
 /// Recognize unmarked compact bases written before this field was introduced.
 pub const COMPACT_READER: &str = "1.3.0";
+pub const RANGEFIND_V2_READER: &str = "2.0.1";
+
+pub fn requires_v2_reader(manifest: &Value) -> bool {
+    manifest["min_rangefind_version"] == RANGEFIND_V2_READER
+        || manifest["features"]["roaringBitmapsV3"] == true
+        || manifest["features"]["docValueManifestV2"] == true
+}
 
 pub fn requires_compact_reader(manifest: &Value) -> bool {
     let pages = &manifest["docs"]["pages"];
@@ -309,4 +333,14 @@ pub fn requires_compact_reader(manifest: &Value) -> bool {
         )
         || pages["compression"] == "gzip-or-zstd-v2"
         || pages["pointers"]["order"] == "hilbert-96-v2"
+}
+
+pub fn required_reader_version(manifest: &Value) -> Option<&'static str> {
+    if requires_v2_reader(manifest) {
+        Some(RANGEFIND_V2_READER)
+    } else if requires_compact_reader(manifest) {
+        Some(COMPACT_READER)
+    } else {
+        None
+    }
 }
