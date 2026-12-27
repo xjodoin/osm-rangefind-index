@@ -222,7 +222,7 @@ impl Locality {
     pub fn assemble(
         &mut self,
         mut relations: Vec<Relation>,
-        ways: &HashMap<i64, Vec<i64>>,
+        ways: &rustc_hash::FxHashMap<i64, Vec<i64>>,
         coord: impl Fn(i64) -> Option<Point>,
     ) {
         relations.sort_by_key(|r| std::cmp::Reverse(r.level));

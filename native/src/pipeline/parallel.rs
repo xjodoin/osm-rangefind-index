@@ -4,7 +4,7 @@ use super::*;
 use std::sync::{Mutex, MutexGuard};
 
 const MIB: u64 = 1024 * 1024;
-const HEADROOM: u64 = 8192 * MIB;
+const HEADROOM: u64 = 6144 * MIB;
 
 fn memory_available() -> Option<u64> {
     let text = fs::read_to_string("/proc/meminfo").ok()?;
@@ -54,11 +54,11 @@ fn memory_available() -> Option<u64> {
 }
 
 pub(super) fn light_region(bytes: u64, records: u64) -> bool {
-    bytes <= 256 * MIB && records <= 4_000_000
+    bytes <= 512 * MIB && records <= 8_000_000
 }
 pub(super) fn light_shard(row: &Value) -> bool {
-    row["bytes"].as_u64().is_some_and(|n| n <= 192 * MIB)
-        && row["docs"].as_u64().is_some_and(|n| n <= 2_000_000)
+    row["bytes"].as_u64().is_some_and(|n| n <= 384 * MIB)
+        && row["docs"].as_u64().is_some_and(|n| n <= 5_000_000)
 }
 
 pub(super) fn schedule<T: Send>(
@@ -68,34 +68,67 @@ pub(super) fn schedule<T: Send>(
     run: impl Fn(T) -> Result<()> + Sync,
 ) -> Result<()> {
     std::thread::scope(|scope| {
-        let mut pending: Option<std::thread::ScopedJoinHandle<'_, Result<()>>> = None;
-        let join = |handle: std::thread::ScopedJoinHandle<'_, Result<()>>| {
+        let mut active: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>> = Vec::new();
+        let join_one = |handle: std::thread::ScopedJoinHandle<'_, Result<()>>| {
             handle
                 .join()
                 .map_err(|_| anyhow::anyhow!("region worker panicked"))?
         };
+        let reap_finished = |active: &mut Vec<std::thread::ScopedJoinHandle<'_, Result<()>>>| {
+            let mut first_err: Option<anyhow::Error> = None;
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].is_finished() {
+                    let h = active.remove(i);
+                    if let Err(e) = join_one(h) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
         let run = &run;
         let result = feed(&mut |item, light| {
+            reap_finished(&mut active)?;
             let parallel = workers > 1 && light;
-            if pending
-                .as_ref()
-                .is_some_and(|p| p.is_finished() || !parallel || !headroom())
-            {
-                join(pending.take().unwrap())?;
-            }
-            if parallel && pending.is_none() {
-                pending = Some(scope.spawn(move || run(item)));
-                Ok(())
-            } else {
+            if !parallel {
+                while !active.is_empty() {
+                    join_one(active.remove(0))?;
+                }
                 run(item)
+            } else {
+                while !active.is_empty() && (active.len() >= workers as usize || !headroom()) {
+                    join_one(active.remove(0))?;
+                }
+                if active.is_empty() && !headroom() {
+                    run(item)
+                } else {
+                    active.push(scope.spawn(move || run(item)));
+                    Ok(())
+                }
             }
         });
         // Never let another worker touch this job after leaving the stage,
         // including when the foreground fails or the deadline is reached.
-        if let Some(handle) = pending {
-            join(handle)?;
+        let mut first_err = result.err();
+        for handle in active {
+            if let Err(e) = join_one(handle) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
-        result
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     })
 }
 
@@ -235,14 +268,41 @@ mod tests {
     }
 
     #[test]
+    fn four_light_regions_overlap_before_exclusive_barrier() -> Result<()> {
+        let barrier = std::sync::Barrier::new(4);
+        let seen = AtomicUsize::new(0);
+        schedule(
+            4,
+            || true,
+            |submit| {
+                for i in 1..=4 {
+                    submit(i, true)?;
+                }
+                submit(5, false)
+            },
+            |i| {
+                if i <= 4 {
+                    barrier.wait();
+                } else {
+                    assert_eq!(seen.load(Ordering::SeqCst), 4);
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )?;
+        assert_eq!(seen.load(Ordering::SeqCst), 5);
+        Ok(())
+    }
+
+    #[test]
     fn large_or_unknown_workloads_are_exclusive() {
-        assert!(light_region(256 * MIB, 4_000_000));
-        assert!(!light_region(256 * MIB + 1, 0));
-        assert!(!light_region(MIB, 4_000_001));
-        assert!(light_shard(&json!({"bytes":192*MIB,"docs":2_000_000})));
-        assert!(!light_shard(&json!({"bytes":193*MIB,"docs":1})));
-        assert!(!light_shard(&json!({"bytes":MIB,"docs":2_000_001})));
+        assert!(light_region(512 * MIB, 8_000_000));
+        assert!(!light_region(512 * MIB + 1, 0));
+        assert!(!light_region(MIB, 8_000_001));
+        assert!(light_shard(&json!({"bytes":384*MIB,"docs":5_000_000})));
+        assert!(!light_shard(&json!({"bytes":385*MIB,"docs":1})));
+        assert!(!light_shard(&json!({"bytes":MIB,"docs":5_000_001})));
         assert!(!light_shard(&json!({})));
-        assert!(Options::try_parse_from(["osm-indexer", "--region-workers", "3"]).is_err());
+        assert!(Options::try_parse_from(["osm-indexer", "--region-workers", "9"]).is_err());
     }
 }

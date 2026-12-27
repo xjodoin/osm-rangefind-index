@@ -360,7 +360,7 @@ pub fn ranges(
     refs: &[i64],
     points: &[Option<Point>],
     tags: &Tags,
-    addresses: &HashMap<i64, Tags>,
+    addresses: &rustc_hash::FxHashMap<i64, Tags>,
 ) -> Vec<Value> {
     let kind = field(tags, "addr:interpolation").to_lowercase();
     let step = match kind.as_str() {

@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use libdeflater::{CompressionLvl, Compressor};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -739,51 +740,88 @@ fn write_graph(
     let group = (pack_size / (64 * 1024)).max(8);
     let mut directory = Vec::new();
     directory.v(layout.leaves.len());
-    for (id, range) in layout.leaves.iter().enumerate() {
-        let b = bounds(g.nodes[range.clone()].iter().copied());
-        let (data, geometry) = leaf(&g, &layout, id, b, shared.map(|(_, refs)| refs), compact)?;
-        let w = &mut writers[shard(id)];
-        if !content_defined && id % group == 0 {
-            w.flush(0)?;
-            w.flush(1)?;
-        }
-        directory.v(range.start);
-        directory.v(range.len());
-        for d in 0..2 {
-            directory.z(b[d] as i64);
-            directory.v(span(b, d))
-        }
-        directory.v(shard(id));
-        if compact {
-            source.update(&data);
-            let bytes = match reuse.as_deref_mut() {
-                Some(cache) => cache.gzip(&mut c, &mut dense, &data)?,
-                None => compress_cell(&mut c, &mut dense, &data)?,
-            };
-            let pointer = w.add_compressed(0, data.len(), bytes, Some(id))?;
-            // Both logical columns share a checksummed range. Readers
-            // resolve the alias before scheduling or inflating the member.
-            pointer.encode(&mut directory);
-            pointer.encode(&mut directory);
-            continue;
-        }
-        for (stream, raw) in [&data, &geometry].into_iter().enumerate() {
-            if let (1, Some((blocks, _))) = (stream, shared) {
-                let block = &blocks[id];
-                source.update((block.raw_len as u64).to_le_bytes());
-                source.update(Sha256::digest(&block.compressed));
-                w.add_compressed(1, block.raw_len, block.compressed.clone(), Some(id))?
-                    .encode(&mut directory);
+    let adaptive_gzip = config["adaptiveRoadGzip"] == true;
+    let precompress = reuse.is_none();
+    let shared_refs = shared.map(|(_, refs)| refs);
+    for batch_start in (0..layout.leaves.len()).step_by(64) {
+        let batch_end = (batch_start + 64).min(layout.leaves.len());
+        let prepared: Vec<Result<_>> = (batch_start..batch_end)
+            .into_par_iter()
+            .map_init(
+                || {
+                    (
+                        Compressor::new(CompressionLvl::new(9).unwrap()),
+                        adaptive_gzip.then(|| Compressor::new(CompressionLvl::new(10).unwrap())),
+                    )
+                },
+                |(lc, ld), id| -> Result<_> {
+                    let range = layout.leaves[id].clone();
+                    let b = bounds(g.nodes[range.clone()].iter().copied());
+                    let (data, geometry) = leaf(&g, &layout, id, b, shared_refs, compact)?;
+                    let gz_data = if precompress {
+                        Some(compress_cell(lc, ld, &data)?)
+                    } else {
+                        None
+                    };
+                    let gz_geom = if precompress && !compact && shared.is_none() {
+                        Some(compress_cell(lc, ld, &geometry)?)
+                    } else {
+                        None
+                    };
+                    Ok((id, range, b, data, geometry, gz_data, gz_geom))
+                },
+            )
+            .collect();
+        for item in prepared {
+            let (id, range, b, data, geometry, gz_data, gz_geom) = item?;
+            let w = &mut writers[shard(id)];
+            if !content_defined && id % group == 0 {
+                w.flush(0)?;
+                w.flush(1)?;
+            }
+            directory.v(range.start);
+            directory.v(range.len());
+            for d in 0..2 {
+                directory.z(b[d] as i64);
+                directory.v(span(b, d))
+            }
+            directory.v(shard(id));
+            if compact {
+                source.update(&data);
+                let bytes = match (gz_data, reuse.as_deref_mut()) {
+                    (Some(pre), _) => pre,
+                    (None, Some(cache)) => cache.gzip(&mut c, &mut dense, &data)?,
+                    (None, None) => compress_cell(&mut c, &mut dense, &data)?,
+                };
+                let pointer = w.add_compressed(0, data.len(), bytes, Some(id))?;
+                // Both logical columns share a checksummed range. Readers
+                // resolve the alias before scheduling or inflating the member.
+                pointer.encode(&mut directory);
+                pointer.encode(&mut directory);
                 continue;
             }
-            source.update((raw.len() as u64).to_le_bytes());
-            source.update(raw);
-            let bytes = match reuse.as_deref_mut() {
-                Some(cache) => cache.gzip(&mut c, &mut dense, raw)?,
-                None => compress_cell(&mut c, &mut dense, raw)?,
-            };
-            let pointer = w.add_compressed(stream, raw.len(), bytes, Some(id))?;
-            pointer.encode(&mut directory);
+            for (stream, (raw, pre)) in [(&data, gz_data), (&geometry, gz_geom)]
+                .into_iter()
+                .enumerate()
+            {
+                if let (1, Some((blocks, _))) = (stream, shared) {
+                    let block = &blocks[id];
+                    source.update((block.raw_len as u64).to_le_bytes());
+                    source.update(Sha256::digest(&block.compressed));
+                    w.add_compressed(1, block.raw_len, block.compressed.clone(), Some(id))?
+                        .encode(&mut directory);
+                    continue;
+                }
+                source.update((raw.len() as u64).to_le_bytes());
+                source.update(raw);
+                let bytes = match (pre, reuse.as_deref_mut()) {
+                    (Some(p), _) => p,
+                    (None, Some(cache)) => cache.gzip(&mut c, &mut dense, raw)?,
+                    (None, None) => compress_cell(&mut c, &mut dense, raw)?,
+                };
+                let pointer = w.add_compressed(stream, raw.len(), bytes, Some(id))?;
+                pointer.encode(&mut directory);
+            }
         }
     }
 

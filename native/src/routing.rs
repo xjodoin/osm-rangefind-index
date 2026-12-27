@@ -19,10 +19,12 @@ struct Head {
 }
 impl Ord for Head {
     fn cmp(&self, b: &Self) -> Ordering {
-        b.key
-            .encode_utf16()
-            .cmp(self.key.encode_utf16())
-            .then_with(|| b.source.cmp(&self.source))
+        let cmp = if b.key.is_ascii() || self.key.is_ascii() {
+            b.key.cmp(&self.key)
+        } else {
+            b.key.encode_utf16().cmp(self.key.encode_utf16())
+        };
+        cmp.then_with(|| b.source.cmp(&self.source))
     }
 }
 impl PartialOrd for Head {

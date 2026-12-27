@@ -24,8 +24,11 @@ pub struct Measure {
 }
 impl Measure {
     pub fn add(&mut self, doc: &Value, terms: &Terms) {
+        self.add_lengths(doc, terms.lengths);
+    }
+    pub fn add_lengths(&mut self, doc: &Value, lengths: [u64; 4]) {
         self.total += 1;
-        for (i, n) in terms.lengths.iter().enumerate() {
+        for (i, n) in lengths.iter().enumerate() {
             self.lengths[i] += n;
         }
         if let (Some(lat), Some(lon)) = (doc["geo_lat"].as_f64(), doc["geo_lon"].as_f64()) {

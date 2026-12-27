@@ -7,6 +7,7 @@ use crate::{
     profile::{Limit, Table},
 };
 use anyhow::{ensure, Result};
+use rayon::prelude::*;
 use std::ops::Range;
 
 mod cache;
@@ -279,15 +280,17 @@ impl Cell {
         if self.border.len() < 2 {
             return Ok(vec![]);
         }
-        let mut heap = Q::default();
-        let mut paths = vec![Path::default(); self.globals.len()];
-        let mut border = vec![false; paths.len()];
+        let mut border = vec![false; self.globals.len()];
         for &b in &self.border {
             border[b as usize] = true
         }
-        let mut out = Vec::new();
-        for (i, &src) in self.border.iter().enumerate() {
-            let stamp = i as u32 + 1;
+        type Shortcut = (u32, u32, u32, Limit, u8);
+        let run_one = |src: u32,
+                       stamp: u32,
+                       heap: &mut Q,
+                       paths: &mut [Path],
+                       limit_list: &[Limit]|
+         -> Vec<Shortcut> {
             paths[src as usize] = Path {
                 stamp,
                 ..Default::default()
@@ -315,9 +318,8 @@ impl Cell {
                     if old.stamp != stamp || next < old.dist {
                         let mut physical = p.limits;
                         if edge.limit != 0 {
-                            for (x, y) in physical
-                                .iter_mut()
-                                .zip(limits.list[edge.limit as usize - 1])
+                            for (x, y) in
+                                physical.iter_mut().zip(limit_list[edge.limit as usize - 1])
                             {
                                 if *x == 0 || (y != 0 && y < *x) {
                                     *x = y
@@ -337,15 +339,61 @@ impl Cell {
                     }
                 }
             }
+            let mut found = Vec::new();
             for &dst in &self.border {
                 let p = paths[dst as usize];
                 if src != dst && p.stamp == stamp && !p.witnessed {
+                    found.push((
+                        self.globals[src as usize],
+                        self.globals[dst as usize],
+                        p.dist.min(0x3fff_ffff) as u32,
+                        p.limits,
+                        p.flags,
+                    ));
+                }
+            }
+            found
+        };
+        let mut out = Vec::new();
+        if self.border.len() >= 8 {
+            let limit_list = limits.list.as_slice();
+            let results: Vec<Vec<Shortcut>> = self
+                .border
+                .par_iter()
+                .map_init(
+                    || (Q::default(), vec![Path::default(); self.globals.len()]),
+                    |(heap, paths), &src| {
+                        for p in paths.iter_mut() {
+                            p.stamp = 0;
+                        }
+                        run_one(src, 1, heap, paths, limit_list)
+                    },
+                )
+                .collect();
+            for batch in results {
+                for (from, to, weight, physical, flags) in batch {
                     out.push(Arc {
-                        from: self.globals[src as usize],
-                        to: self.globals[dst as usize],
-                        weight: p.dist.min(0x3fff_ffff) as u32,
-                        limit: limits.id(p.limits),
-                        flags: p.flags,
+                        from,
+                        to,
+                        weight,
+                        limit: limits.id(physical),
+                        flags,
+                        shortcut: true,
+                    });
+                }
+            }
+        } else {
+            let mut heap = Q::default();
+            let mut paths = vec![Path::default(); self.globals.len()];
+            for (i, &src) in self.border.iter().enumerate() {
+                let batch = run_one(src, i as u32 + 1, &mut heap, &mut paths, &limits.list);
+                for (from, to, weight, physical, flags) in batch {
+                    out.push(Arc {
+                        from,
+                        to,
+                        weight,
+                        limit: limits.id(physical),
+                        flags,
                         shortcut: true,
                     });
                 }

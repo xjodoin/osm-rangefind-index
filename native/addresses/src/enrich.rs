@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, Read, Write},
     path::Path,
 };
 use tempfile::NamedTempFile;
@@ -230,34 +230,114 @@ impl Drop for Scratch {
     }
 }
 
+enum OutputMsg {
+    Data(Vec<u8>),
+    Commit,
+}
+
 struct Output<'a> {
     path: &'a Path,
-    data: BufWriter<GzEncoder<NamedTempFile>>,
+    buf: Vec<u8>,
+    tx: Option<std::sync::mpsc::SyncSender<OutputMsg>>,
+    worker: Option<std::thread::JoinHandle<Result<u64>>>,
 }
 impl<'a> Output<'a> {
     fn new(path: &'a Path, level: u32, stage: &Scratch) -> Result<Self> {
         let file = NamedTempFile::new_in(&stage.dir)?;
+        let dest = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OutputMsg>(8);
+        let worker = std::thread::Builder::new()
+            .name("rf-addr-gz".into())
+            .spawn(move || -> Result<u64> {
+                let mut enc = GzEncoder::new(file, Compression::new(level));
+                let mut commit = false;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        OutputMsg::Data(chunk) => enc.write_all(&chunk)?,
+                        OutputMsg::Commit => {
+                            commit = true;
+                            break;
+                        }
+                    }
+                }
+                if !commit {
+                    return Ok(0);
+                }
+                let file = enc.finish()?;
+                file.as_file().sync_all()?;
+                let len = file.as_file().metadata()?.len();
+                file.persist(&dest)?;
+                sync_dir(dest.parent().unwrap())?;
+                Ok(len)
+            })?;
         Ok(Self {
             path,
-            data: BufWriter::with_capacity(
-                256 * 1024,
-                GzEncoder::new(file, Compression::new(level)),
-            ),
+            buf: Vec::with_capacity(256 * 1024),
+            tx: Some(tx),
+            worker: Some(worker),
         })
     }
     fn line(&mut self, line: &str) -> Result<()> {
-        self.data.write_all(line.as_bytes())?;
-        self.data.write_all(b"\n")?;
+        self.buf.extend_from_slice(line.as_bytes());
+        self.buf.push(b'\n');
+        if self.buf.len() >= 256 * 1024 {
+            let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(256 * 1024));
+            if let Some(tx) = &self.tx {
+                tx.send(OutputMsg::Data(chunk))
+                    .map_err(|_| anyhow::anyhow!("address gzip writer failed"))?;
+            }
+        }
         Ok(())
     }
-    fn commit(self) -> Result<u64> {
-        let encoder = self.data.into_inner().map_err(|e| e.into_error())?;
-        let file = encoder.finish()?;
-        file.as_file().sync_all()?;
-        let len = file.as_file().metadata()?.len();
-        file.persist(self.path)?;
-        sync_dir(self.path.parent().unwrap())?;
-        Ok(len)
+    fn commit(mut self) -> Result<u64> {
+        let _ = self.path;
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            if let Some(tx) = &self.tx {
+                tx.send(OutputMsg::Data(chunk))
+                    .map_err(|_| anyhow::anyhow!("address gzip writer failed"))?;
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            tx.send(OutputMsg::Commit)
+                .map_err(|_| anyhow::anyhow!("address gzip writer failed"))?;
+        }
+        self.worker
+            .take()
+            .expect("gzip worker")
+            .join()
+            .map_err(|_| anyhow::anyhow!("address gzip writer panicked"))?
+    }
+}
+impl Write for Output<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= 256 * 1024 {
+            let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(256 * 1024));
+            if let Some(tx) = &self.tx {
+                tx.send(OutputMsg::Data(chunk))
+                    .map_err(|_| std::io::Error::other("address gzip writer failed"))?;
+            }
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(256 * 1024));
+            if let Some(tx) = &self.tx {
+                tx.send(OutputMsg::Data(chunk))
+                    .map_err(|_| std::io::Error::other("address gzip writer failed"))?;
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for Output<'_> {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -417,11 +497,11 @@ fn full_pass(
             if !duplicate || cache.is_some() {
                 let doc = civic(s, &r, &key)?;
                 if let Some(cache) = cache.as_mut() {
-                    write!(cache.data, "c{i}\t{full}")?;
+                    write!(cache, "c{i}\t{full}")?;
                     if !weak.is_empty() {
-                        write!(cache.data, "\u{1e}{weak}")?
+                        write!(cache, "\u{1e}{weak}")?
                     }
-                    cache.data.write_all(b"\t")?;
+                    cache.write_all(b"\t")?;
                     cache.line(&doc)?;
                 }
                 if !duplicate {
@@ -442,7 +522,7 @@ fn full_pass(
             crate::check(stop)?;
         }
         if let Some(cache) = cache.as_mut() {
-            cache.data.write_all(b"p\t")?;
+            cache.write_all(b"p\t")?;
             cache.line(doc)?;
         }
         out.line(doc)?;

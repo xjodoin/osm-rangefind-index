@@ -10,4 +10,5 @@ User=ubuntu
 Group=ubuntu
 WorkingDirectory=/srv/osm-rangefind-index
 Environment=INDEX_LOG_FILE=logs/weekend.log
-ExecStart=/srv/osm-rangefind-index/scripts/nightly.sh --region-workers 2 --max-hours 47
+Environment=ADDRESS_CANDIDATE_CACHE=1
+ExecStart=/srv/osm-rangefind-index/scripts/nightly.sh --region-workers 4 --max-hours 47

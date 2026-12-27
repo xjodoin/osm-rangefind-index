@@ -3,6 +3,7 @@
 //! Truncated or malformed runs abort the build before publication.
 use anyhow::{ensure, Result};
 use lz4_flex::frame::{FrameDecoder, FrameEncoder};
+use rayon::prelude::*;
 use std::{
     cmp::{Ordering, Reverse},
     collections::BinaryHeap,
@@ -127,7 +128,7 @@ pub(crate) struct External<T> {
     bytes: usize,
     paths: Vec<PathBuf>,
 }
-impl<T: Record> External<T> {
+impl<T: Record + Send> External<T> {
     pub fn new(dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&dir)?;
         Ok(Self {
@@ -149,7 +150,7 @@ impl<T: Record> External<T> {
         if self.mem.is_empty() {
             return Ok(());
         }
-        self.mem.sort_unstable();
+        self.mem.par_sort_unstable();
         let path = self.dir.join(format!("{}.lz4", self.paths.len()));
         let mut writer = FrameEncoder::new(BufWriter::new(File::create(&path)?));
         for row in &self.mem {
@@ -166,7 +167,7 @@ impl<T: Record> External<T> {
         // A single run already fits in the sort budget. Consume it directly
         // instead of writing and re-reading an LZ4 frame per reducer.
         if self.paths.is_empty() {
-            self.mem.sort_unstable();
+            self.mem.par_sort_unstable();
             for row in self.mem {
                 emit(row)?;
             }

@@ -13,9 +13,10 @@ use anyhow::{ensure, Context, Result};
 use flate2::{write::GzEncoder, Compression};
 use osmpbf::RelMemberType;
 use roaring::RoaringTreemap;
+use rustc_hash::FxHashMap as HashMap;
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     fs::File,
     io::{BufWriter, Write},
     path::Path,
@@ -35,6 +36,43 @@ fn tags<'a>(items: impl Iterator<Item = (&'a str, &'a str)>) -> Tags {
 fn potential((k, _): (&str, &str)) -> bool {
     k == "name" || k.starts_with("addr:") || crate::tags::CATEGORY_KEYS.contains(&k)
 }
+struct AsyncBuf {
+    buf: Vec<u8>,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+impl AsyncBuf {
+    fn finish(mut self) -> Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            self.tx
+                .send(chunk)
+                .map_err(|_| anyhow::anyhow!("extract gzip writer failed"))?;
+        }
+        Ok(())
+    }
+}
+impl Write for AsyncBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= 256 * 1024 {
+            let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(256 * 1024));
+            self.tx
+                .send(chunk)
+                .map_err(|_| std::io::Error::other("extract gzip writer failed"))?;
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(256 * 1024));
+            self.tx
+                .send(chunk)
+                .map_err(|_| std::io::Error::other("extract gzip writer failed"))?;
+        }
+        Ok(())
+    }
+}
+
 fn write(w: &mut impl Write, d: Value) -> Result<()> {
     serde_json::to_writer(&mut *w, &d)?;
     w.write_all(b"\n")?;
@@ -68,16 +106,33 @@ fn extract_with_limit(pbf: &Path, out: &Path, limit: usize) -> Result<u64> {
     let mut relations = Vec::new();
     let mut local = Locality::default();
     let mut boundary = BTreeSet::new();
-    let mut ways = HashMap::new();
+    let mut ways = HashMap::default();
     let mut used = RoaringTreemap::new();
     let mut interpolation = RoaringTreemap::new();
     let mut coords = Coords::default();
-    let mut addresses = HashMap::new();
+    let mut addresses = HashMap::default();
     let mut docs = 0;
-    let mut output = GzEncoder::new(
-        BufWriter::with_capacity(1024 * 1024, File::create_new(out)?),
-        Compression::fast(),
-    );
+    let out_file = File::create_new(out)?;
+    let (gz_tx, gz_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+    let gz_worker = std::thread::Builder::new()
+        .name("rf-extract-gz".into())
+        .spawn(move || -> Result<()> {
+            let mut enc = GzEncoder::new(
+                BufWriter::with_capacity(1024 * 1024, out_file),
+                Compression::fast(),
+            );
+            while let Ok(chunk) = gz_rx.recv() {
+                enc.write_all(&chunk)?;
+            }
+            let mut w = enc.finish().context("finish corpus")?;
+            w.flush()?;
+            w.get_ref().sync_all()?;
+            Ok(())
+        })?;
+    let mut output = AsyncBuf {
+        buf: Vec::with_capacity(256 * 1024),
+        tx: gz_tx,
+    };
     for pass in 1..=4 {
         let keep = |contents: &blocks::Contents| match pass {
             2 => contents.boundary(&boundary),
@@ -273,7 +328,7 @@ fn extract_with_limit(pbf: &Path, out: &Path, limit: usize) -> Result<u64> {
         if pass == 3 {
             coords.records.sort_unstable_by_key(|p| p.0);
             local.assemble(std::mem::take(&mut relations), &ways, |id| coords.get(id));
-            ways = HashMap::new();
+            ways = HashMap::default();
             used = RoaringTreemap::new();
             interpolation = RoaringTreemap::new();
         }
@@ -294,8 +349,9 @@ fn extract_with_limit(pbf: &Path, out: &Path, limit: usize) -> Result<u64> {
         pbf.display()
     );
     ensure!(docs > 0, "empty OSM extract for {}", pbf.display());
-    let mut w = output.finish().context("finish corpus")?;
-    w.flush()?;
-    w.get_ref().sync_all()?;
+    output.finish()?;
+    gz_worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("extract gzip writer panicked"))??;
     Ok(docs)
 }

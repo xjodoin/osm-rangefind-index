@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::Result;
 use flate2::{write::GzEncoder, Compression};
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::{
     fs::File,
@@ -80,51 +81,108 @@ impl Record {
         let (mut original, mut actual, mut raw_offset) = (0, 0, 0);
         let mut offset = 0;
         header.seq(&[BLOCK, rows.len().div_ceil(BLOCK), external as usize]);
-        for group in rows.chunks(BLOCK) {
-            impacts.clear();
-            let mut bytes = Vec::with_capacity(6 * group.len());
-            let (mut max, mut best) = (0, 0);
-            for &(doc, score) in group {
-                let impact = ((score as f64 * idf / 10.).round() as usize).max(1);
-                bytes.seq(&[doc as usize, impact]);
-                if adaptive {
-                    impacts.push((doc, impact));
-                }
-                if impact > max {
-                    max = impact;
-                    best = doc as usize;
-                }
-            }
-            let mut compressed = external.then(|| crate::binary::compressed(&bytes));
-            original += width(raw_offset);
-            actual += width(offset);
-            raw_offset += bytes.len();
-            if let Some(ref gzip) = compressed {
-                original += layout.advance(gzip.len(), bytes.len());
-            } else {
-                original += bytes.len();
-            }
-            let codec = adaptive::select(&impacts, &mut bytes, compressed.as_mut());
-            header.seq(&[
-                offset,
-                group.len(),
+        if external {
+            let chunks: Vec<&[(u32, u32)]> = rows.chunks(BLOCK).collect();
+            let prepared: Vec<_> = chunks
+                .into_par_iter()
+                .map(|group| {
+                    let mut impacts = Vec::new();
+                    let mut bytes = Vec::with_capacity(6 * group.len());
+                    let (mut max, mut best) = (0, 0);
+                    for &(doc, score) in group {
+                        let impact = ((score as f64 * idf / 10.).round() as usize).max(1);
+                        bytes.seq(&[doc as usize, impact]);
+                        if adaptive {
+                            impacts.push((doc, impact));
+                        }
+                        if impact > max {
+                            max = impact;
+                            best = doc as usize;
+                        }
+                    }
+                    let orig_raw_len = bytes.len();
+                    let mut gzip = crate::binary::compressed(&bytes);
+                    let orig_gz_len = gzip.len();
+                    let codec = adaptive::select(&impacts, &mut bytes, Some(&mut gzip));
+                    let mut summary_bytes = Vec::new();
+                    filters.summary(group.iter().map(|r| r.0), &mut summary_bytes);
+                    (
+                        orig_raw_len,
+                        orig_gz_len,
+                        bytes.len(),
+                        gzip,
+                        codec,
+                        group.len(),
+                        max,
+                        best,
+                        group[0].0 as usize,
+                        group.last().unwrap().0 as usize,
+                        summary_bytes,
+                    )
+                })
+                .collect();
+            for (
+                orig_raw_len,
+                orig_gz_len,
+                final_raw_len,
+                gzip,
+                codec,
+                group_len,
                 max,
                 best,
-                group[0].0 as usize,
-                group.last().unwrap().0 as usize,
-                codec,
-            ]);
-            filters.summary(group.iter().map(|r| r.0), &mut header);
-            offset += bytes.len();
-            if let Some(gzip) = compressed {
-                let ptr = packs.append_compressed(&gzip, bytes.len())?;
+                first_doc,
+                last_doc,
+                summary_bytes,
+            ) in prepared
+            {
+                original += width(raw_offset);
+                actual += width(offset);
+                raw_offset += orig_raw_len;
+                original += layout.advance(orig_gz_len, orig_raw_len);
+                header.seq(&[offset, group_len, max, best, first_doc, last_doc, codec]);
+                header.extend_from_slice(&summary_bytes);
+                offset += final_raw_len;
+                let ptr = packs.append_compressed(&gzip, final_raw_len)?;
                 actual += width(ptr.pack) + width(ptr.start) + width(ptr.len) + width(ptr.raw);
                 ptr.encode(&mut header, false);
-            } else {
+                header.var(0);
+            }
+        } else {
+            for group in rows.chunks(BLOCK) {
+                impacts.clear();
+                let mut bytes = Vec::with_capacity(6 * group.len());
+                let (mut max, mut best) = (0, 0);
+                for &(doc, score) in group {
+                    let impact = ((score as f64 * idf / 10.).round() as usize).max(1);
+                    bytes.seq(&[doc as usize, impact]);
+                    if adaptive {
+                        impacts.push((doc, impact));
+                    }
+                    if impact > max {
+                        max = impact;
+                        best = doc as usize;
+                    }
+                }
+                original += width(raw_offset);
+                actual += width(offset);
+                raw_offset += bytes.len();
+                original += bytes.len();
+                let codec = adaptive::select(&impacts, &mut bytes, None);
+                header.seq(&[
+                    offset,
+                    group.len(),
+                    max,
+                    best,
+                    group[0].0 as usize,
+                    group.last().unwrap().0 as usize,
+                    codec,
+                ]);
+                filters.summary(group.iter().map(|r| r.0), &mut header);
+                offset += bytes.len();
                 actual += bytes.len();
                 data.append(&mut bytes);
+                header.var(0);
             }
-            header.var(0);
         }
         header.seq(&[0, 0, 0]);
         Ok(Self {

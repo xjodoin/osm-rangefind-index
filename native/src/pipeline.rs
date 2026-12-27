@@ -1256,16 +1256,45 @@ impl Job<'_> {
             let tmp = tempfile::Builder::new()
                 .prefix("root-")
                 .tempdir_in(&self.work)?;
-            if !self.args.no_text_routing {
-                blocks["text_routing"] = routing::text(tmp.path(), paths, ids, &first["analysis"])?;
+            let tmp_path = tmp.path();
+            let analysis = &first["analysis"];
+            let (text_res, suggest_res, cat_res) = std::thread::scope(|scope| {
+                let text_h = (!self.args.no_text_routing)
+                    .then(|| scope.spawn(move || routing::text(tmp_path, paths, ids, analysis)));
+                let suggest_h = (!self.args.no_suggest_routing).then(|| {
+                    scope.spawn(move || routing::suggest(tmp_path, paths, ids, compact_prefixes))
+                });
+                let cat_h = (!self.args.no_category_lexicon)
+                    .then(|| scope.spawn(move || routing::categories(paths)));
+                let text_res = text_h
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("text routing panicked"))?
+                    })
+                    .transpose()?;
+                let suggest_res = suggest_h
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("suggest routing panicked"))?
+                    })
+                    .transpose()?
+                    .flatten();
+                let cat_res = cat_h
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("category lexicon panicked"))?
+                    })
+                    .transpose()?;
+                Ok::<_, anyhow::Error>((text_res, suggest_res, cat_res))
+            })?;
+            if let Some(t) = text_res {
+                blocks["text_routing"] = t;
             }
-            if !self.args.no_suggest_routing {
-                if let Some(s) = routing::suggest(tmp.path(), paths, ids, compact_prefixes)? {
-                    blocks["suggest_routing"] = s;
-                }
+            if let Some(s) = suggest_res {
+                blocks["suggest_routing"] = s;
             }
-            if !self.args.no_category_lexicon {
-                blocks["category_lexicon"] = routing::categories(paths)?;
+            if let Some(c) = cat_res {
+                blocks["category_lexicon"] = c;
             }
             let mut files = vec![];
             for prefix in ["text-routing", "authority"] {

@@ -87,7 +87,7 @@ impl<'a> Reader<'a> {
     fn open(path: &'a Path) -> Result<Self> {
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(4);
+            .min(8);
         Ok(Self::Pbf {
             path,
             pool: rayon::ThreadPoolBuilder::new()

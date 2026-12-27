@@ -9,6 +9,7 @@ mod geo;
 mod geodelta;
 mod page_compression;
 pub use generations::{regroup, try_update, update};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 mod runs;
 mod scoring;
@@ -120,33 +121,102 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
     let mut measure = scoring::Measure::default();
     let mut initial = vec![];
     let mut corpus = Sha256::new();
-    scan_bytes(input, |index, line| {
-        corpus.update(line);
-        corpus.update(b"\n");
-        let doc: Value = serde_json::from_slice(line)
-            .with_context(|| format!("invalid place {} in {}", index + 1, input.display()))?;
-        let terms = analysis::Terms::new(&doc);
-        measure.add(&doc, &terms);
-        let mut display = docs::payload(&doc, index)?;
-        if keep_aliases {
-            if let Some(aliases) = doc.get("aliases").filter(|v| !v.is_null()) {
-                display["aliases"] = aliases.clone();
+    {
+        let mut stream = open_stream(input)?;
+        let mut batch: Vec<(u32, Vec<u8>)> = Vec::with_capacity(2048);
+        let mut line = Vec::new();
+        let mut index = 0u32;
+        let flush_batch = |batch: &mut Vec<(u32, Vec<u8>)>,
+                           measure: &mut scoring::Measure,
+                           docs: &mut docs::Docs,
+                           initial: &mut Vec<Value>,
+                           columns: &mut docs::Columns,
+                           filters: &mut filters::Filters,
+                           points: &mut geo::Points,
+                           postings: &mut runs::Runs,
+                           authority: &mut runs::Runs|
+         -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let processed: Vec<Result<_>> = batch
+                .par_iter()
+                .map(|(idx, raw)| -> Result<_> {
+                    let doc: Value = serde_json::from_slice(raw).with_context(|| {
+                        format!("invalid place {} in {}", idx + 1, input.display())
+                    })?;
+                    let terms = analysis::Terms::new(&doc);
+                    let lengths = terms.lengths;
+                    let scores = terms.scores(scoring.avg);
+                    let mut display = docs::payload(&doc, *idx)?;
+                    if keep_aliases {
+                        if let Some(aliases) = doc.get("aliases").filter(|v| !v.is_null()) {
+                            display["aliases"] = aliases.clone();
+                        }
+                    }
+                    let auth = analysis::authority(&doc);
+                    Ok((*idx, doc, lengths, display, scores, auth))
+                })
+                .collect();
+            for item in processed {
+                let (idx, doc, lengths, display, scores, auth) = item?;
+                measure.add_lengths(&doc, lengths);
+                docs.add(&display, idx)?;
+                if initial.len() < 10 {
+                    initial.push(display);
+                }
+                columns.add(&doc, idx, filters)?;
+                points.add(&doc, idx);
+                for (key, score) in scores {
+                    postings.push(key, idx, score)?;
+                }
+                for (key, score) in auth {
+                    authority.push(key, idx, score)?;
+                }
+            }
+            batch.clear();
+            Ok(())
+        };
+        loop {
+            line.clear();
+            if stream.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let trimmed = line.trim_ascii_end();
+            corpus.update(trimmed);
+            corpus.update(b"\n");
+            batch.push((index, trimmed.to_vec()));
+            index += 1;
+            ensure!(index < i32::MAX as u32, "too many documents in one shard");
+            if batch.len() == 2048 {
+                flush_batch(
+                    &mut batch,
+                    &mut measure,
+                    &mut docs,
+                    &mut initial,
+                    &mut columns,
+                    &mut filters,
+                    &mut points,
+                    &mut postings,
+                    &mut authority,
+                )?;
             }
         }
-        docs.add(&display, index)?;
-        if initial.len() < 10 {
-            initial.push(display);
-        }
-        columns.add(&doc, index, &mut filters)?;
-        points.add(&doc, index);
-        for (key, score) in terms.scores(scoring.avg) {
-            postings.push(key, index, score)?;
-        }
-        for (key, score) in analysis::authority(&doc) {
-            authority.push(key, index, score)?;
-        }
-        Ok(())
-    })?;
+        flush_batch(
+            &mut batch,
+            &mut measure,
+            &mut docs,
+            &mut initial,
+            &mut columns,
+            &mut filters,
+            &mut points,
+            &mut postings,
+            &mut authority,
+        )?;
+    }
     ensure!(measure.total > 0, "empty corpus");
     fs::write(
         output.join("_build/corpus.sha256"),
