@@ -15,11 +15,11 @@ fresh corpus. The importer decompresses inputs in process.
   appends rewind to those offsets before retry. Completed jobs keep their
   catalog snapshot across the provider's refresh interval. Keep the complete
   region list and the original `work/address-sources` directory when resuming.
-- Enrichment uses an exact, local SQLite index. The Bloom filter avoids
-  unnecessary reads. Every potential match still goes through the exact
-  lookup. The candidate cache can outlive changes to the OSM base. Set
-  `ADDRESS_CANDIDATE_CACHE=0` to save disk space at the cost of rebuilding
-  candidates. The SQLite scratch directory is reclaimed at restart.
+- Enrichment uses an in-memory `xxh3-128` deduplication set and postal
+  accumulator to avoid per-row SQLite overhead. The candidate cache can outlive
+  changes to the OSM base. Set `ADDRESS_CANDIDATE_CACHE=0` to save disk space at
+  the cost of rebuilding candidates. The scratch directory is reclaimed at
+  restart.
 - Set `reuseCached` on the sources configuration to reuse downloaded files and
   the prior catalog during a resumed run. New or missing jobs still need a
   valid token. An interrupt or deadline stops processing without committing

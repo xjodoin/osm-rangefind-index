@@ -237,10 +237,13 @@ pub(crate) fn read_source(
         _ => "none",
     };
     match s["compression"].as_str().unwrap_or(default) {
-        "gzip" | "gz" => parse(&mut MultiGzDecoder::new(BufReader::new(file))),
-        "none" => parse(&mut BufReader::new(file)),
+        "gzip" | "gz" => parse(&mut MultiGzDecoder::new(BufReader::with_capacity(
+            256 * 1024,
+            file,
+        ))),
+        "none" => parse(&mut BufReader::with_capacity(256 * 1024, file)),
         "zip" => {
-            let mut zip = zip::ZipArchive::new(BufReader::new(file))?;
+            let mut zip = zip::ZipArchive::new(BufReader::with_capacity(256 * 1024, file))?;
             let entry = item(&s["archiveEntry"]);
             if !entry.is_empty() {
                 return parse(&mut zip.by_name(entry)?);

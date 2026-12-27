@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
 use rangefind::authority::normalize_address_authority_key as normalize;
-use rusqlite::Connection;
+use rustc_hash::FxHashSet;
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
@@ -17,7 +17,7 @@ use tempfile::NamedTempFile;
 
 mod cache;
 mod keys;
-use keys::{BaseFilter, Streets};
+use keys::{key_hash, prefixed_hash, Streets};
 mod postal;
 
 fn join(parts: &[&str], sep: &str) -> String {
@@ -169,32 +169,183 @@ fn base_keys(doc: &Value) -> (String, String) {
     }
 }
 
-fn allowed(record: &Record, source: &Value, region: &str) -> bool {
-    let rule = &source["partition"];
-    let filter = &rule["regions"][region];
-    if filter.is_null() {
-        return true;
+fn opt_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    struct OptStr;
+    impl<'de> serde::de::Visitor<'de> for OptStr {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+        fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: serde::Deserializer<'de>>(
+            self,
+            d: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
     }
-    let field = item(&rule["field"]);
-    let value = match field {
-        "country" => &record.country,
-        "state" => &record.state,
-        "city" => &record.city,
-        "district" => &record.district,
-        "postcode" => &record.postcode,
-        "id" => &record.id,
-        "street" => &record.street,
-        "unit" => &record.unit,
-        "kind" => &record.kind,
-        "houseNumber" => &record.house_number,
-        "url" => &record.url,
-        _ => return false,
-    };
-    let code = value.to_uppercase();
-    if filter.is_array() {
-        list(filter).iter().any(|x| item(x).to_uppercase() == code)
+    deserializer.deserialize_any(OptStr)
+}
+
+#[derive(Default, serde::Deserialize)]
+struct BaseDoc {
+    #[serde(default, deserialize_with = "opt_string")]
+    address: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    house_number: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    street: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    city: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    state: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    country: Option<String>,
+}
+
+fn base_keys_doc(doc: &BaseDoc) -> (String, String) {
+    let number = doc.house_number.as_deref().unwrap_or("");
+    let street = doc.street.as_deref().unwrap_or("");
+    if number.is_empty() || street.is_empty() {
+        (
+            normalize(doc.address.as_deref().unwrap_or("")),
+            String::new(),
+        )
     } else {
-        item(filter).to_uppercase() == code
+        keys(
+            number,
+            street,
+            doc.city.as_deref().unwrap_or(""),
+            doc.state.as_deref().unwrap_or(""),
+            doc.country.as_deref().unwrap_or(""),
+        )
+    }
+}
+
+enum PartitionField {
+    Country,
+    State,
+    City,
+    District,
+    Postcode,
+    Id,
+    Street,
+    Unit,
+    Kind,
+    HouseNumber,
+    Url,
+}
+
+enum PartitionFilter {
+    AllowAll,
+    DenyAll,
+    Match {
+        field: PartitionField,
+        values: Vec<String>,
+    },
+}
+
+impl PartitionFilter {
+    fn new(source: &Value, region: &str) -> Self {
+        let rule = &source["partition"];
+        let filter = &rule["regions"][region];
+        if filter.is_null() {
+            return Self::AllowAll;
+        }
+        let field = match item(&rule["field"]) {
+            "country" => PartitionField::Country,
+            "state" => PartitionField::State,
+            "city" => PartitionField::City,
+            "district" => PartitionField::District,
+            "postcode" => PartitionField::Postcode,
+            "id" => PartitionField::Id,
+            "street" => PartitionField::Street,
+            "unit" => PartitionField::Unit,
+            "kind" => PartitionField::Kind,
+            "houseNumber" => PartitionField::HouseNumber,
+            "url" => PartitionField::Url,
+            _ => return Self::DenyAll,
+        };
+        let values = if filter.is_array() {
+            list(filter)
+                .iter()
+                .map(|x| item(x).to_uppercase())
+                .collect()
+        } else {
+            vec![item(filter).to_uppercase()]
+        };
+        Self::Match { field, values }
+    }
+
+    fn matches(&self, record: &Record) -> bool {
+        match self {
+            Self::AllowAll => true,
+            Self::DenyAll => false,
+            Self::Match { field, values } => {
+                let value = match field {
+                    PartitionField::Country => &record.country,
+                    PartitionField::State => &record.state,
+                    PartitionField::City => &record.city,
+                    PartitionField::District => &record.district,
+                    PartitionField::Postcode => &record.postcode,
+                    PartitionField::Id => &record.id,
+                    PartitionField::Street => &record.street,
+                    PartitionField::Unit => &record.unit,
+                    PartitionField::Kind => &record.kind,
+                    PartitionField::HouseNumber => &record.house_number,
+                    PartitionField::Url => &record.url,
+                };
+                values.iter().any(|target| {
+                    if target.is_ascii() {
+                        value.eq_ignore_ascii_case(target)
+                    } else {
+                        value.to_uppercase() == *target
+                    }
+                })
+            }
+        }
     }
 }
 
@@ -365,37 +516,15 @@ struct Counts {
     postal_docs: u64,
 }
 
-// The scratch database has no durability requirement. Place it next to the
-// output, unlink it on completion and cap the page cache at 128 MiB so the
-// largest provider doesn't require a country-sized in-memory set.
-fn scratch(parent: &Path) -> Result<(NamedTempFile, Connection)> {
-    let file = NamedTempFile::new_in(parent)?;
-    let db = Connection::open(file.path())?;
-    db.execute_batch(
-        "
-        PRAGMA journal_mode=OFF;
-        PRAGMA synchronous=OFF;
-        PRAGMA temp_store=FILE;
-        PRAGMA cache_size=-131072;
-        BEGIN;
-        CREATE TABLE base (key TEXT PRIMARY KEY) WITHOUT ROWID;
-        CREATE TABLE seen (key TEXT PRIMARY KEY) WITHOUT ROWID;
-    ",
-    )?;
-    Ok((file, db))
-}
-
 fn copy_base(
     input: &Path,
     out: &mut Output,
-    db: &Connection,
     has_sources: bool,
-    filter: &mut BaseFilter,
     stop: crate::Control,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, FxHashSet<u128>)> {
     let mut osm_docs = 0u64;
     let mut osm_addresses = 0;
-    let mut insert = db.prepare("INSERT OR IGNORE INTO base VALUES (?)")?;
+    let mut base = FxHashSet::default();
     lines(osm_reader(input)?, |line| {
         if osm_docs.is_multiple_of(4096) {
             crate::check(stop)?;
@@ -405,45 +534,38 @@ fn copy_base(
         if !has_sources {
             return Ok(());
         }
-        let doc: Value = serde_json::from_str(line)?;
-        let (full, loose) = base_keys(&doc);
+        let doc: BaseDoc = serde_json::from_str(line)?;
+        let (full, loose) = base_keys_doc(&doc);
         if !full.is_empty() || !loose.is_empty() {
             osm_addresses += 1
         }
         if !full.is_empty() {
-            let key = format!("f\u{1f}{full}");
-            filter.insert(&key);
-            insert.execute([key])?;
+            base.insert(prefixed_hash(b"f\x1f", &full));
         }
         if !loose.is_empty() {
-            let key = format!("l\u{1f}{loose}");
-            filter.insert(&key);
-            insert.execute([key])?;
-        }
-        if osm_docs.is_multiple_of(250_000) {
-            db.execute_batch("COMMIT; BEGIN")?
+            base.insert(prefixed_hash(b"l\x1f", &loose));
         }
         Ok(())
     })?;
-    Ok((osm_docs, osm_addresses))
+    Ok((osm_docs, osm_addresses, base))
 }
 
 fn full_pass(
-    db: &Connection,
+    base: &FxHashSet<u128>,
     out: &mut Output,
     mut cache: Option<&mut Output>,
     sources: &[Value],
     region: &str,
-    filter: &BaseFilter,
     stop: crate::Control,
 ) -> Result<(Counts, Vec<Value>)> {
-    let mut postal = postal::Postal::new(db)?;
-    let mut seen = db.prepare("INSERT OR IGNORE INTO seen VALUES (?)")?;
-    let mut base = db.prepare("SELECT 1 FROM base WHERE key=?")?;
+    let mut postal = postal::Postal::new(sources);
+    let mut seen = FxHashSet::<u128>::default();
     let mut streets = Streets::default();
     let mut counts = Counts::default();
     let mut by_source = Vec::new();
     for (i, s) in sources.iter().enumerate() {
+        let filter = PartitionFilter::new(s, region);
+        let include_addresses = s["includeAddresses"] != false;
         let mut row_count = 0u64;
         let mut normalized = 0u64;
         let mut addresses = 0u64;
@@ -453,53 +575,44 @@ fn full_pass(
             }
             counts.rows_read += 1;
             row_count += 1;
-            let Some(r) = record.filter(|r| allowed(r, s, region)) else {
+            let Some(r) = record.filter(|r| filter.matches(r)) else {
                 counts.invalid += 1;
                 return Ok(());
             };
             counts.normalized += 1;
             normalized += 1;
-            if counts.normalized % 250_000 == 0 {
-                db.execute_batch("COMMIT; BEGIN")?
-            }
             if counts.normalized % 1_000_000 == 0 {
                 eprintln!("{region}: {} address records normalized", counts.normalized)
             }
             if r.kind == "postal_code" {
-                postal.add(i, s, &r, false)?;
+                postal.add(i, &r, false);
                 counts.postal_samples += 1;
                 return Ok(());
             }
             let (key, loose) = streets.candidate(&r);
-            if key.is_empty() || seen.execute([&key])? == 0 {
+            if key.is_empty() || !seen.insert(key_hash(&key)) {
                 counts.source_duplicates += 1;
                 return Ok(());
             }
             counts.unique_civic += 1;
             if !r.postcode.is_empty() {
-                postal.add(i, s, &r, true)?;
+                postal.add(i, &r, true);
                 counts.postal_samples += 1;
             }
-            if s["includeAddresses"] == false {
+            if !include_addresses {
                 return Ok(());
             }
-            let full = format!("f\u{1f}{key}");
-            let weak = if loose.is_empty() {
-                String::new()
-            } else {
-                format!("l\u{1f}{loose}")
-            };
-            let duplicate = (filter.possible(&full) && base.exists([&full])?)
-                || (filter.possible(&weak) && base.exists([&weak])?);
+            let duplicate = base.contains(&prefixed_hash(b"f\x1f", &key))
+                || (!loose.is_empty() && base.contains(&prefixed_hash(b"l\x1f", &loose)));
             if duplicate {
                 counts.osm_duplicates += 1;
             }
             if !duplicate || cache.is_some() {
                 let doc = civic(s, &r, &key)?;
                 if let Some(cache) = cache.as_mut() {
-                    write!(cache, "c{i}\t{full}")?;
-                    if !weak.is_empty() {
-                        write!(cache, "\u{1e}{weak}")?
+                    write!(cache, "c{i}\tf\u{1f}{key}")?;
+                    if !loose.is_empty() {
+                        write!(cache, "\u{1e}l\u{1f}{loose}")?
                     }
                     cache.write_all(b"\t")?;
                     cache.line(&doc)?;
@@ -517,7 +630,8 @@ fn full_pass(
             "invalid":row_count-normalized,"addressesWritten":addresses}),
         );
     }
-    postal.documents(db, |doc| {
+    drop(seen);
+    postal.documents(|doc| {
         if counts.postal_docs.is_multiple_of(4096) {
             crate::check(stop)?;
         }
@@ -533,7 +647,7 @@ fn full_pass(
 }
 
 /// Stream a plain or gzipped OSM JSONL input into an atomically published
-/// gzipped corpus. No source candidate or SQLite files become public artifacts.
+/// gzipped corpus. No source candidate files become public artifacts.
 pub fn enrich(input: &Path, output: &Path, region: &Value, prepared: &Value) -> Result<Value> {
     enrich_with_control(input, output, region, prepared, &|| false)
 }
@@ -557,10 +671,7 @@ pub fn enrich_with_control(
     let parent = output.parent().context("Missing enrichment directory")?;
     let stage = Scratch::new(parent)?;
     let mut out = Output::new(output, 3, &stage)?;
-    let (_scratch, db) = scratch(&stage.dir)?;
-    let mut filter = BaseFilter::new(input.metadata()?.len());
-    let (osm_docs, osm_addresses) =
-        copy_base(input, &mut out, &db, !sources.is_empty(), &mut filter, stop)?;
+    let (osm_docs, osm_addresses, base) = copy_base(input, &mut out, !sources.is_empty(), stop)?;
     let cache_enabled =
         !sources.is_empty() && std::env::var("ADDRESS_CANDIDATE_CACHE").as_deref() != Ok("0");
     let (counts, by_source, cache_status) = if cache_enabled {
@@ -573,13 +684,12 @@ pub fn enrich_with_control(
         let key = cache::key(sources, rid)?;
         let meta = read_meta(&meta_path)?;
         if cache::usable(&path, &meta, &key) {
-            let (totals, by_source) =
-                cache::replay(&path, &meta, &db, &mut out, sources, &filter, stop)?;
+            let (totals, by_source) = cache::replay(&path, &meta, &base, &mut out, sources, stop)?;
             (totals, by_source, "hit")
         } else {
             let mut cache = Output::new(&path, 1, &stage)?;
             let (totals, by_source) =
-                full_pass(&db, &mut out, Some(&mut cache), sources, rid, &filter, stop)?;
+                full_pass(&base, &mut out, Some(&mut cache), sources, rid, stop)?;
             if meta_path.exists() {
                 fs::remove_file(&meta_path)?;
             }
@@ -588,10 +698,9 @@ pub fn enrich_with_control(
             (totals, by_source, "miss")
         }
     } else {
-        let (totals, by_source) = full_pass(&db, &mut out, None, sources, rid, &filter, stop)?;
+        let (totals, by_source) = full_pass(&base, &mut out, None, sources, rid, stop)?;
         (totals, by_source, "disabled")
     };
-    db.execute_batch("COMMIT")?;
     crate::check(stop)?;
     let bytes = out.commit()?;
     let mut meta = serde_json::to_value(&counts)?;

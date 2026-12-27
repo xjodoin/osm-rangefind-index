@@ -1,11 +1,12 @@
 //! Read and write the same source-only candidate stream as the JS worker.
 //! Recheck the OSM duplicate set on every replay, even for unchanged providers.
 use super::{
-    base_keys, clean, file_sha, fingerprint, item, lines, list, osm_reader, url, write_meta,
-    Counts, Output,
+    base_keys, clean, file_sha, fingerprint, item,
+    keys::{key_hash, prefixed_hash},
+    lines, list, osm_reader, url, write_meta, Counts, Output,
 };
 use anyhow::{ensure, Context, Result};
-use rusqlite::Connection;
+use rustc_hash::FxHashSet;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -72,10 +73,9 @@ pub(super) fn save(
 pub(super) fn replay(
     path: &Path,
     meta: &Value,
-    db: &Connection,
+    base: &FxHashSet<u128>,
     out: &mut Output,
     sources: &[Value],
-    filter: &super::BaseFilter,
     stop: crate::Control,
 ) -> Result<(Counts, Vec<Value>)> {
     let mut counts: Counts = serde_json::from_value(meta["totals"].clone())?;
@@ -85,7 +85,6 @@ pub(super) fn replay(
         "Incompatible cached address source metadata"
     );
     let mut written = vec![0u64; sources.len()];
-    let mut lookup = db.prepare("SELECT 1 FROM base WHERE key=?")?;
     let mut postals = 0;
     let mut rows = 0u64;
     lines(osm_reader(path)?, |line| {
@@ -103,7 +102,7 @@ pub(super) fn replay(
         let (index, doc) = if let Some(index) = tag.strip_prefix('c') {
             let (keys, doc) = payload.split_once('\t').context("Missing candidate keys")?;
             for key in keys.split('\u{1e}') {
-                if filter.possible(key) && lookup.exists([key])? {
+                if !key.is_empty() && base.contains(&key_hash(key)) {
                     duplicate = true;
                     break;
                 }
@@ -112,8 +111,8 @@ pub(super) fn replay(
         } else {
             let index = tag.strip_prefix('j').context("Unknown candidate type")?;
             let (key, loose) = base_keys(&serde_json::from_str(payload)?);
-            duplicate = lookup.exists([format!("f\u{1f}{key}")])?
-                || lookup.exists([format!("l\u{1f}{loose}")])?;
+            duplicate = (!key.is_empty() && base.contains(&prefixed_hash(b"f\x1f", &key)))
+                || (!loose.is_empty() && base.contains(&prefixed_hash(b"l\x1f", &loose)));
             (index, payload)
         };
         let num = index.parse::<usize>()?;

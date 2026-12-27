@@ -162,29 +162,32 @@ impl Job<'_> {
     }
 }
 
-// FIFO prevents a waiting large region from being starved by small ones.
-// Do not hold the writer lock or a slot while waiting on the ready queue.
+// Allow up to `region_workers` concurrent jobs with at most one heavy
+// (exclusive) job running alongside light ones while headroom permits.
+// Track waiting heavy jobs so light arrivals cannot starve them.
 #[derive(Default)]
 struct Slots {
-    next: u64,
-    turn: u64,
     active: usize,
     exclusive: bool,
+    heavy_waiting: usize,
 }
 #[derive(Default)]
 pub(super) struct Gate {
     slots: Mutex<Slots>,
     wake: Condvar,
 }
-struct Permit<'a>(&'a Gate);
+struct Permit<'a> {
+    gate: &'a Gate,
+    heavy: bool,
+}
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        let mut slots = self.0.slots.lock().unwrap();
+        let mut slots = self.gate.slots.lock().unwrap();
         slots.active -= 1;
-        if slots.active == 0 {
+        if self.heavy {
             slots.exclusive = false;
         }
-        self.0.wake.notify_all();
+        self.gate.wake.notify_all();
     }
 }
 impl Gate {
@@ -198,23 +201,33 @@ impl Gate {
         f()
     }
     fn enter(&self, group: &Workers, light: bool) -> Result<Permit<'_>> {
+        let workers = group.args.region_workers.max(1) as usize;
         let mut slots = self.slots.lock().unwrap();
-        let ticket = slots.next;
-        slots.next += 1;
-        while slots.turn != ticket
-            || (slots.active != 0
-                && (slots.exclusive
-                    || !light
-                    || slots.active >= group.args.region_workers as usize
-                    || !group.headroom()))
-        {
-            slots = self.wake.wait(slots).unwrap();
+        if !light {
+            slots.heavy_waiting += 1;
+            while slots.active != 0
+                && (slots.exclusive || slots.active >= workers || !group.headroom())
+            {
+                slots = self.wake.wait(slots).unwrap();
+            }
+            slots.heavy_waiting -= 1;
+            slots.active += 1;
+            slots.exclusive = true;
+        } else {
+            while slots.active != 0
+                && (slots.active >= workers
+                    || !group.headroom()
+                    || (!slots.exclusive && slots.heavy_waiting > 0))
+            {
+                slots = self.wake.wait(slots).unwrap();
+            }
+            slots.active += 1;
         }
-        slots.turn += 1;
-        slots.active += 1;
-        slots.exclusive = !light;
         drop(slots);
-        let permit = Permit(self);
+        let permit = Permit {
+            gate: self,
+            heavy: !light,
+        };
         self.wake.notify_all();
         group.check()?;
         Ok(permit)
@@ -405,6 +418,64 @@ mod tests {
     use super::*;
     use flate2::{write::GzEncoder, Compression};
     use std::sync::Arc;
+    #[test]
+    fn gate_overlaps_light_with_one_heavy_and_serializes_second_heavy() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut args = Options::parse_from(["osm-indexer", "--region-workers", "3"]);
+        args.work = tmp.path().to_owned();
+        let mut job = Job {
+            args: &args,
+            config: json!({}),
+            regions: vec![],
+            profiles: vec![],
+            root: args.work.join("public"),
+            work: args.work.join("native-v1"),
+            db: json!({"schema":1,"regions":{},"run":{}}),
+            store: None,
+            reserve: 0,
+            deadline: None,
+            last_status: None,
+        };
+        let group = Workers::new(&mut job);
+        let gate = Gate::default();
+        if !group.headroom() {
+            return Ok(());
+        }
+        let first_heavy_done = AtomicBool::new(false);
+        let (light_tx, light_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        std::thread::scope(|scope| -> Result<()> {
+            let gate = &gate;
+            let group = &group;
+            let first_heavy_done = &first_heavy_done;
+            let h1 = scope.spawn(move || -> Result<()> {
+                gate.run(group, false, || {
+                    entered_tx.send(()).unwrap();
+                    light_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                    first_heavy_done.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5))?;
+            let h2 = scope.spawn(move || -> Result<()> {
+                gate.run(group, false, || {
+                    assert!(first_heavy_done.load(Ordering::SeqCst));
+                    Ok(())
+                })
+            });
+            // Light job enters while h1 holds the heavy permit.
+            gate.run(group, true, || {
+                light_tx.send(()).unwrap();
+                Ok(())
+            })?;
+            h1.join().unwrap()?;
+            h2.join().unwrap()?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     #[test]
     fn frozen_search_streams_backlog_and_live_regions_then_commits_metadata() -> Result<()> {
         let tmp = tempfile::tempdir()?;

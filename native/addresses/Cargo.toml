@@ -11,10 +11,11 @@ csv = "1"
 flate2 = { version = "1", features = ["zlib-rs"] }
 rangefind = { version = "2.0.1", default-features = false, features = ["authority"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rustc-hash = "2"
 ryu-js = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zip = { version = "2.4", default-features = false, features = ["deflate"] }

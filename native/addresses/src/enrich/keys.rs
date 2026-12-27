@@ -1,52 +1,25 @@
-//! Keep frequently repeated street suffixes hot and avoid random SQLite
-//! reads for absent OSM keys. The Bloom filter cannot accept a duplicate
-//! by itself, since every positive result is checked against the database.
+//! Keep frequently repeated street suffixes hot and hash address keys with
+//! 128-bit xxh3 for exact in-memory deduplication without SQLite round-trips.
 use super::{join, keys, normalize, Record};
-use std::{
-    collections::{hash_map::RandomState, HashMap},
-    hash::BuildHasher,
-};
+use rustc_hash::FxHashMap;
+use std::fmt::Write as _;
+use xxhash_rust::xxh3::{xxh3_128, Xxh3};
 
-pub(super) struct BaseFilter {
-    seed: RandomState,
-    bits: Vec<u64>,
+pub(super) fn key_hash(key: &str) -> u128 {
+    xxh3_128(key.as_bytes())
 }
 
-impl BaseFilter {
-    pub(super) fn new(bytes: u64) -> Self {
-        // A 16 MiB cap covers 4M distinct keys with ~0.33% false positives.
-        let words = (bytes / 512).clamp(1024, 1 << 21).next_power_of_two() as usize;
-        Self {
-            seed: RandomState::new(),
-            bits: vec![0; words],
-        }
-    }
-    fn positions(&self, key: &str) -> [(usize, u64); 2] {
-        let h = self.seed.hash_one(key);
-        [h, h >> 32].map(|value| {
-            (
-                (value as usize >> 6) & (self.bits.len() - 1),
-                1u64 << (value & 63),
-            )
-        })
-    }
-    pub(super) fn insert(&mut self, key: &str) {
-        for (word, mask) in self.positions(key) {
-            self.bits[word] |= mask
-        }
-    }
-    pub(super) fn possible(&self, key: &str) -> bool {
-        !key.is_empty()
-            && self
-                .positions(key)
-                .iter()
-                .all(|&(word, mask)| self.bits[word] & mask != 0)
-    }
+pub(super) fn prefixed_hash(prefix: &[u8], body: &str) -> u128 {
+    let mut hasher = Xxh3::new();
+    hasher.update(prefix);
+    hasher.update(body.as_bytes());
+    hasher.digest128()
 }
 
 #[derive(Default)]
 pub(super) struct Streets {
-    cache: HashMap<String, (String, String)>,
+    cache: FxHashMap<String, (String, String)>,
+    scratch: String,
     bytes: usize,
 }
 
@@ -82,25 +55,29 @@ impl Streets {
         if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
             return keys(number, &r.street, &r.city, &r.state, &r.country);
         }
-        let suffix = format!(
+        self.scratch.clear();
+        let _ = write!(
+            self.scratch,
             "{}\u{1f}{}\u{1f}{}\u{1f}{}",
             r.street, r.city, r.state, r.country
         );
-        if self.bytes >= 16 * 1024 * 1024 || self.cache.len() >= 100_000 {
-            self.cache.clear();
-            self.bytes = 0;
-        }
-        let size = suffix.len();
-        let (full, loose) = self.cache.entry(suffix).or_insert_with(|| {
+        let (full, loose) = if let Some(entry) = self.cache.get(self.scratch.as_str()) {
+            entry
+        } else {
+            if self.bytes >= 16 * 1024 * 1024 || self.cache.len() >= 100_000 {
+                self.cache.clear();
+                self.bytes = 0;
+            }
+            let suffix = self.scratch.clone();
             let full = normalize(&join(&[&r.street, &r.city, &r.state, &r.country], " "));
             let loose = if r.city.is_empty() {
                 String::new()
             } else {
                 normalize(&join(&[&r.street, &r.city], " "))
             };
-            self.bytes += size + full.len() + loose.len();
-            (full, loose)
-        });
+            self.bytes += suffix.len() + full.len() + loose.len();
+            self.cache.entry(suffix).or_insert((full, loose))
+        };
         (
             with_number(number, full),
             if r.city.is_empty() {
@@ -133,6 +110,19 @@ mod tests {
                     normalize(&format!("{number} {suffix}"))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn prefixed_hash_matches_concat() {
+        for s in [
+            "",
+            "12 main st",
+            "rue de la paix quebec",
+            "東京都中央区 1-1",
+        ] {
+            assert_eq!(prefixed_hash(b"f\x1f", s), key_hash(&format!("f\u{1f}{s}")));
+            assert_eq!(prefixed_hash(b"l\x1f", s), key_hash(&format!("l\u{1f}{s}")));
         }
     }
 }

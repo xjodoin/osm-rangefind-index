@@ -1,5 +1,6 @@
-//! At most one extra build alongside the caller. A large region forms a
-//! barrier, as do scoring and root publication. No additional region queue.
+//! At most `workers` concurrent builds, with at most one heavy region or
+//! shard overlapping light ones whenever memory/disk headroom allows. Scoring
+//! and root publication remain barriers. No additional region queue.
 use super::*;
 use std::sync::{Mutex, MutexGuard};
 
@@ -68,25 +69,40 @@ pub(super) fn schedule<T: Send>(
     run: impl Fn(T) -> Result<()> + Sync,
 ) -> Result<()> {
     std::thread::scope(|scope| {
-        let mut active: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>> = Vec::new();
-        let join_one = |handle: std::thread::ScopedJoinHandle<'_, Result<()>>| {
-            handle
+        struct Active<'s> {
+            id: usize,
+            heavy: bool,
+            handle: std::thread::ScopedJoinHandle<'s, Result<()>>,
+        }
+        struct NotifyOnDrop {
+            id: usize,
+            tx: std::sync::mpsc::Sender<usize>,
+        }
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                let _ = self.tx.send(self.id);
+            }
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+        let mut active: Vec<Active<'_>> = Vec::new();
+        let mut next_id = 0usize;
+        let join_id = |active: &mut Vec<Active<'_>>, id: usize| -> Result<()> {
+            let Some(pos) = active.iter().position(|a| a.id == id) else {
+                return Ok(());
+            };
+            active
+                .remove(pos)
+                .handle
                 .join()
                 .map_err(|_| anyhow::anyhow!("region worker panicked"))?
         };
-        let reap_finished = |active: &mut Vec<std::thread::ScopedJoinHandle<'_, Result<()>>>| {
+        let drain_ready = |active: &mut Vec<Active<'_>>| -> Result<()> {
             let mut first_err: Option<anyhow::Error> = None;
-            let mut i = 0;
-            while i < active.len() {
-                if active[i].is_finished() {
-                    let h = active.remove(i);
-                    if let Err(e) = join_one(h) {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
+            while let Ok(id) = done_rx.try_recv() {
+                if let Err(e) = join_id(active, id) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
                     }
-                } else {
-                    i += 1;
                 }
             }
             match first_err {
@@ -94,32 +110,52 @@ pub(super) fn schedule<T: Send>(
                 None => Ok(()),
             }
         };
+        let wait_one = |active: &mut Vec<Active<'_>>| -> Result<()> {
+            let id = done_rx
+                .recv()
+                .map_err(|_| anyhow::anyhow!("region completion channel closed"))?;
+            join_id(active, id)
+        };
         let run = &run;
         let result = feed(&mut |item, light| {
-            reap_finished(&mut active)?;
-            let parallel = workers > 1 && light;
-            if !parallel {
-                while !active.is_empty() {
-                    join_one(active.remove(0))?;
-                }
+            drain_ready(&mut active)?;
+            if workers <= 1 {
+                return run(item);
+            }
+            let heavy = !light;
+            while !active.is_empty()
+                && ((heavy && active.iter().any(|a| a.heavy))
+                    || active.len() >= workers as usize
+                    || !headroom())
+            {
+                wait_one(&mut active)?;
+                drain_ready(&mut active)?;
+            }
+            if active.is_empty() && !headroom() {
                 run(item)
             } else {
-                while !active.is_empty() && (active.len() >= workers as usize || !headroom()) {
-                    join_one(active.remove(0))?;
-                }
-                if active.is_empty() && !headroom() {
+                let id = next_id;
+                next_id += 1;
+                let tx = done_tx.clone();
+                let handle = scope.spawn(move || {
+                    let _notify = NotifyOnDrop { id, tx };
                     run(item)
-                } else {
-                    active.push(scope.spawn(move || run(item)));
-                    Ok(())
-                }
+                });
+                active.push(Active { id, heavy, handle });
+                Ok(())
             }
         });
+        drop(done_tx);
         // Never let another worker touch this job after leaving the stage,
         // including when the foreground fails or the deadline is reached.
         let mut first_err = result.err();
-        for handle in active {
-            if let Err(e) = join_one(handle) {
+        for entry in active {
+            if let Err(e) = entry
+                .handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("region worker panicked"))
+                .and_then(|r| r)
+            {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -183,7 +219,42 @@ mod tests {
     use std::sync::{atomic::AtomicUsize, mpsc};
 
     #[test]
-    fn two_small_regions_overlap_then_large_runs_alone() -> Result<()> {
+    fn light_and_heavy_overlap_while_two_heavy_regions_serialize() -> Result<()> {
+        let barrier = std::sync::Barrier::new(3);
+        let first_heavy_done = AtomicBool::new(false);
+        let seen = AtomicUsize::new(0);
+        schedule(
+            4,
+            || true,
+            |submit| {
+                submit(1, false)?;
+                submit(2, true)?;
+                submit(3, true)?;
+                submit(4, false)
+            },
+            |i| {
+                match i {
+                    1 => {
+                        barrier.wait();
+                        std::thread::sleep(Duration::from_millis(20));
+                        first_heavy_done.store(true, Ordering::SeqCst);
+                    }
+                    2 | 3 => {
+                        barrier.wait();
+                    }
+                    4 => assert!(first_heavy_done.load(Ordering::SeqCst)),
+                    _ => unreachable!(),
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )?;
+        assert_eq!(seen.load(Ordering::SeqCst), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn finished_light_worker_frees_slot_while_heavy_still_runs() -> Result<()> {
         let (tx, rx) = mpsc::channel();
         let rx = Mutex::new(rx);
         let seen = AtomicUsize::new(0);
@@ -191,15 +262,15 @@ mod tests {
             2,
             || true,
             |submit| {
-                submit(1, true)?;
+                submit(1, false)?;
                 submit(2, true)?;
-                submit(3, false)
+                submit(3, true)
             },
             |i| {
                 match i {
                     1 => rx.lock().unwrap().recv_timeout(Duration::from_secs(5))?,
-                    2 => tx.send(())?,
-                    3 => assert_eq!(seen.load(Ordering::SeqCst), 2),
+                    2 => {}
+                    3 => tx.send(())?,
                     _ => unreachable!(),
                 }
                 seen.fetch_add(1, Ordering::SeqCst);
