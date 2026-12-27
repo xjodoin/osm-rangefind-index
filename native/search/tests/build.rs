@@ -135,7 +135,7 @@ fn generations_wrap_replace_and_compact() -> Result<()> {
     };
     docs[0]["name"] = json!("Laval");
     docs[0]["search_name"] = json!("Laval");
-    docs.push(json!({"id":"node/3","name":"Moncton","search_name":"Moncton","type":"city","category":"place"}));
+    docs.push(json!({"id":"node/3","name":"Moncton","search_name":"Moncton","type":"city","category":"place","lat":46.09,"lon":-64.77,"geo_lat":46.09,"geo_lon":-64.77}));
     docs.swap(0, 2);
     write("after", &docs)?;
     let gen = update("base", "before", "after", "g1", &config)?;
@@ -195,6 +195,49 @@ fn generations_wrap_replace_and_compact() -> Result<()> {
     let remote = update("base", "before", "after", "remote", &config)?;
     assert_eq!(gen["generations"], remote["generations"]);
     assert!(!path("remote/docs/packs").exists());
+    Ok(())
+}
+
+#[test]
+fn geo_less_delta_compacts_instead_of_emitting_broken_generation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = |name: &str| tmp.path().join(name);
+    let mut docs = fixture().to_vec();
+    let write = |file: &str, docs: &[Value]| {
+        fs::write(
+            path(file),
+            docs.iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+    write("before", &docs)?;
+    rf_search::stats(&[("places".into(), path("before"))], &path("stats.json"))?;
+    let config = json!({"scoringStats":path("stats.json"),"maxDeltaRatio":1.});
+    let base = rf_search::build(&path("before"), &path("base"), &config)?;
+    assert_eq!(base["features"]["geo"], true);
+    docs.push(json!({"id":"node/no-geo","name":"Moncton","search_name":"Moncton","type":"city","category":"place"}));
+    write("after", &docs)?;
+    assert!(rf_search::try_update(
+        &path("base"),
+        &path("before"),
+        &path("after"),
+        &path("try_out"),
+        &config
+    )?
+    .is_none());
+    assert!(fs::read_dir(path("try_out"))?.next().is_none());
+    let compacted = rf_search::update(
+        &path("base"),
+        &path("before"),
+        &path("after"),
+        &path("compacted"),
+        &config,
+    )?;
+    assert!(compacted["generations"].is_null());
+    assert_eq!(compacted["features"]["geo"], true);
+    assert_eq!(compacted["total"], 3);
     Ok(())
 }
 
@@ -276,7 +319,7 @@ fn grouped_pages_are_deterministic_and_pack_only_once() -> Result<()> {
         }
     }
     assert_eq!(end, data.len());
-    let extra = json!({"id":"n2059","name":"New","search_name":"New","type":"shop"});
+    let extra = json!({"id":"n2059","name":"New","search_name":"New","type":"shop","lat":45.5,"lon":-73.5,"geo_lat":45.5,"geo_lon":-73.5});
     writeln!(input, "{extra}")?;
     fs::write(path("fresh"), &input)?;
     let gen = rf_search::update(

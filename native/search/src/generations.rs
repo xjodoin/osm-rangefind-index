@@ -470,23 +470,15 @@ pub fn try_update(
         return Ok(None);
     }
     let sidecars = output.join("_build");
-    fs::create_dir(&sidecars)?;
-    copy_objects(previous, output, true)?;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let (mut manifest, mut full) = if diff.rows.is_empty() {
+        fs::create_dir(&sidecars)?;
+        copy_objects(previous, output, true)?;
         for name in ["terms.jsonl.gz", crate::sidecar::name(&base), "types.json"] {
             link(&base.join(name), &sidecars.join(name))?;
         }
         (root, read(&previous.join("manifest.json"))?)
     } else {
-        if gens.len() == 1 {
-            for suffix in [".json", ".min.json"] {
-                link(
-                    &previous.join(format!("manifest{suffix}")),
-                    &output.join(format!("manifest.gen0000{suffix}")),
-                )?;
-            }
-        }
         let path = work.join("delta.jsonl");
         let mut stream = BufWriter::new(File::create(&path)?);
         let mut verify = Sha256::new();
@@ -506,7 +498,7 @@ pub fn try_update(
             "corpus changed during update"
         );
         let number = gens.len();
-        let dir = output.join(format!("gen-{number:04}"));
+        let stage_dir = work.join(format!("gen-{number:04}"));
         let mut config = config.clone();
         if config["scoringStats"].as_str().is_none_or(str::is_empty) {
             let summary = work.join("stats.json");
@@ -515,7 +507,25 @@ pub fn try_update(
         }
         config["osmDocs"] = Value::Null;
         config["docs"] = json!(diff.rows.len());
-        let delta = build(&path, &dir, &config)?;
+        let delta = build(&path, &stage_dir, &config)?;
+        // A child generation without geo fields makes Rangefind's generational
+        // reverse-geocode probe fail even though the base generation has geo.
+        if root["features"]["geo"] == true && delta["features"]["geo"] != true {
+            drop(tmp);
+            return Ok(None);
+        }
+        fs::create_dir(&sidecars)?;
+        copy_objects(previous, output, true)?;
+        if gens.len() == 1 {
+            for suffix in [".json", ".min.json"] {
+                link(
+                    &previous.join(format!("manifest{suffix}")),
+                    &output.join(format!("manifest.gen0000{suffix}")),
+                )?;
+            }
+        }
+        let dir = output.join(format!("gen-{number:04}"));
+        fs::rename(&stage_dir, &dir)?;
         gens.push(generation(&delta, number));
         let alive: usize = gens
             .iter()
