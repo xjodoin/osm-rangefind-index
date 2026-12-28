@@ -5,8 +5,48 @@ use anyhow::Result;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::OnceLock};
 const FIELDS: [&str; 2] = ["category", "type"];
+
+/// Canonical OSM POI types from `native/src/categories.json`, pinned into both
+/// `filter_bitmaps` and `geo.category_cells` so high-frequency non-POI tags
+/// cannot evict them.
+pub fn canonical_type_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let spec: Value = serde_json::from_str(include_str!("../../src/categories.json"))
+            .expect("valid categories.json");
+        spec["types"]
+            .as_array()
+            .expect("categories.json types array")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+fn select_top_codes(counts: &[usize], limit: usize, pinned: &[u16]) -> Vec<usize> {
+    let mut is_pinned = vec![false; counts.len()];
+    let mut pinned_present = Vec::new();
+    for &raw in pinned {
+        let code = raw as usize;
+        if code >= 1 && code < counts.len() && counts[code] > 0 && !is_pinned[code] {
+            is_pinned[code] = true;
+            pinned_present.push(code);
+        }
+    }
+    pinned_present.sort_unstable_by_key(|&code| (std::cmp::Reverse(counts[code]), code));
+    let mut rest: Vec<usize> = (1..counts.len())
+        .filter(|&code| counts[code] > 0 && !is_pinned[code])
+        .collect();
+    rest.sort_unstable_by_key(|&code| (std::cmp::Reverse(counts[code]), code));
+    let keep = limit.max(pinned_present.len());
+    let mut selected = pinned_present;
+    selected.extend(rest);
+    selected.truncate(keep);
+    selected
+}
 // Keep a bounded posting list while building rarely tagged detail facets.
 // Publish either every code for a field or none. Older readers may treat a
 // partial group of matching codes as complete.
@@ -127,6 +167,7 @@ impl Filters {
         manifest: &mut Value,
         adaptive: bool,
         roaring_v3: bool,
+        pinned_types: &[u16],
     ) -> Result<()> {
         let mut packs = Packs::new(dir.join("filter-bitmaps/packs"))?;
         let mut fields = json!({});
@@ -146,9 +187,11 @@ impl Filters {
             for codes in &self.codes {
                 counts[codes[i] as usize] += 1;
             }
-            let mut selected: Vec<_> = (1..size).collect();
-            selected.sort_unstable_by_key(|&code| (std::cmp::Reverse(counts[code]), code));
-            selected.truncate(if i == 0 { 64 } else { 160 });
+            let selected = if i == 0 {
+                select_top_codes(&counts, 64, &[])
+            } else {
+                select_top_codes(&counts, 256, pinned_types)
+            };
             self.top[i] = selected.iter().map(|&code| code as u16).collect();
             let mut indices = vec![None; size];
             let mut values = json!({});
@@ -285,6 +328,45 @@ fn access_masks_are_complete_or_omitted() {
     f.add([Some(1), None]);
     f.detail("wheelchair", &[1], 0);
     assert!(f.detail_masks(crate::access::GROUPS[0]).is_none());
+}
+
+#[test]
+fn canonical_types_are_pinned_in_select_top_codes() {
+    let names = canonical_type_names();
+    for expected in [
+        "hospital",
+        "restaurant",
+        "cafe",
+        "pharmacy",
+        "museum",
+        "university",
+        "aerodrome",
+        "hotel",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "missing canonical type {expected}"
+        );
+    }
+
+    let mut counts = vec![0usize; 260];
+    for code in 1..=220 {
+        counts[code] = 1000 + code;
+    }
+    counts[250] = 5; // rare pinned type
+    counts[251] = 0; // absent pinned type
+    counts[240] = 10; // rare unpinned type (should be kept after 220 + 1)
+
+    let selected = select_top_codes(&counts, 256, &[250, 251, 250, 9999]);
+    assert!(selected.contains(&250), "rare pinned code 250 must be included");
+    assert!(!selected.contains(&251), "zero-count pinned code 251 must be excluded");
+    assert!(selected.contains(&220), "top frequent code must be included");
+    assert!(selected.contains(&240), "remaining room should keep code 240");
+    assert!(selected.len() <= 256);
+
+    // When limit is smaller than non-pinned high-frequency codes, pinned wins.
+    let tight = select_top_codes(&counts, 5, &[250, 251]);
+    assert_eq!(tight, vec![250, 220, 219, 218, 217]);
 }
 
 fn write_roaring_bitmap_v3(

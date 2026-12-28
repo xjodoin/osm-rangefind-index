@@ -1127,6 +1127,13 @@ impl Columns {
         self.start += count;
         Ok(())
     }
+    pub fn type_codes_for(&self, names: &[String]) -> Vec<u16> {
+        names
+            .iter()
+            .filter_map(|name| self.facets[1].lookup.get(name.as_str()).copied())
+            .filter_map(|code| u16::try_from(code).ok())
+            .collect()
+    }
     pub fn finish(mut self, dir: &Path, manifest: &mut Value, v2_manifest: bool) -> Result<()> {
         self.flush()?;
         let packs = self.packs.finish()?;

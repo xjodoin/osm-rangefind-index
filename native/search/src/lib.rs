@@ -251,12 +251,14 @@ pub fn build(input: &Path, output: &Path, config: &Value) -> Result<Value> {
         manifest["features"]["docPages"] = json!(true);
         manifest["features"]["denseDocPointers"] = json!(false);
     }
+    let pinned_types = columns.type_codes_for(filters::canonical_type_names());
     columns.finish(output, &mut manifest, config["docValueManifestV2"] == true)?;
     filters.publish(
         output,
         &mut manifest,
         config["adaptiveBitmapsV2"] == true,
         config["roaringBitmapsV3"] == true,
+        &pinned_types,
     )?;
     let size = config["overrides"]["geoLeafSize"].as_u64().unwrap_or(512) as usize;
     let capsules = config["overrides"]["geoCapsules"]
